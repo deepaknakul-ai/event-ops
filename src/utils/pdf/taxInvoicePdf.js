@@ -5,6 +5,17 @@ import QRCode from "qrcode";
 import { formatCurrencyPDF, fmtDate, getFYFromDate, getProjectGSTBreakdown, getProjectGrandTotal, amountToWordsINR, round2 } from "../helpers";
 import { GST_STATE_CODES } from "../constants";
 
+  // Force a breakdown item's tax into the given supply direction, preserving the
+  // line's statutory rate and total tax. The invoice's stored supply_type is the
+  // reported truth; the per-line split must follow it, never contradict it.
+  export const rebucketGstItem = (it, isIGST) => {
+    const g = round2((it.cgstAmt || 0) + (it.sgstAmt || 0) + (it.igstAmt || 0));
+    const rate = it.gstRate != null ? it.gstRate : 0;
+    if (isIGST) return { ...it, igstRate: rate, igstAmt: g, cgstRate: 0, sgstRate: 0, cgstAmt: 0, sgstAmt: 0 };
+    const half = round2(g / 2);
+    return { ...it, cgstRate: rate / 2, sgstRate: rate / 2, cgstAmt: half, sgstAmt: round2(g - half), igstRate: 0, igstAmt: 0 };
+  };
+
   export const generateClassicInvoicePDF = async (invoice, ctx) => {
   const { clients, projects, getOrgSettings, logAction, addToast } = ctx;
     try {
@@ -41,12 +52,16 @@ import { GST_STATE_CODES } from "../constants";
       const invNo = invoice.invoice_no || '—';
       const dueDate = invoice.due_date ? new Date(invoice.due_date).toLocaleDateString('en-IN') : '';
 
-      // GST direction based on first project
+      // GST direction: the ISSUE-TIME org GSTIN (immutable on the invoice) keeps
+      // the recomputed per-item split aligned with what was reported to the buyer
+      // — a later org-GSTIN edit or a missing snapshot must not flip the invoice
+      // between CGST+SGST and IGST on reprint. Stored supply_type wins outright.
+      const splitOrgGstin = invoice.org_gstin_at_issue || org?.gstin || '';
       const firstProject = linkedProjects[0];
       const gstBD0 = firstProject
-        ? getProjectGSTBreakdown(firstProject, org?.gstin || '', billToGstin || '')
+        ? getProjectGSTBreakdown(firstProject, splitOrgGstin, billToGstin || '')
         : { supplyType: 'CGST_SGST', items: [], totals: { taxable: 0, cgstAmt: 0, sgstAmt: 0, igstAmt: 0, total: 0 }, placeOfSupply: '' };
-      const isIGST = gstBD0.supplyType === 'IGST';
+      const isIGST = invoice.supply_type ? invoice.supply_type === 'IGST' : gstBD0.supplyType === 'IGST';
 
       const drawCompactHeader = () => {
         if (pdfDoc.internal.getCurrentPageInfo().pageNumber === 1) return;
@@ -122,11 +137,16 @@ import { GST_STATE_CODES } from "../constants";
       }
       pdfDoc.setTextColor(0,0,0); y += boxH + 4;
 
-      // Aggregate items from all projects
+      // Aggregate items from all projects, re-bucketed into the invoice's OWN
+      // supply direction. The breakdown splits each line into CGST/SGST or IGST
+      // fields by GSTIN inference; when that inference disagreed with the stored
+      // invoice (edited GSTIN, missing snapshot, live client data), the printed
+      // columns showed 0% / ₹0.00 tax on every line — worst on the 0%/5%
+      // logistics charges (transport, accommodation, travel, food).
       const allItems = [];
       linkedProjects.forEach(p => {
-        const bd = getProjectGSTBreakdown(p, org?.gstin || '', client?.gstin || '');
-        allItems.push(...bd.items);
+        const bd = getProjectGSTBreakdown(p, splitOrgGstin, billToGstin || '');
+        allItems.push(...bd.items.map(it => rebucketGstItem(it, isIGST)));
       });
 
       const colHeaders = isIGST
@@ -282,10 +302,22 @@ import { GST_STATE_CODES } from "../constants";
       const billToContact = client?.contact_number || client?.phone || client?.mobile || '';
 
       const linkedProjects = projects.filter(p => (invoice.project_ids || []).includes(p.id));
-      const allItems = [];
-      linkedProjects.forEach(p => { allItems.push(...getProjectGSTBreakdown(p, org.gstin || '', billToGstin || '').items); });
+      // Issue-time GSTIN for the recomputed split (immutable on the invoice) —
+      // a later org-GSTIN edit must not flip the reprint's direction.
+      const splitOrgGstin = invoice.org_gstin_at_issue || org.gstin || '';
+      const rawItems = [];
+      linkedProjects.forEach(p => { rawItems.push(...getProjectGSTBreakdown(p, splitOrgGstin, billToGstin || '').items); });
 
-      const isIGST = (invoice.supply_type || '') === 'IGST';
+      // Supply direction: the STORED invoice decides (it was fixed at issue and
+      // reported to the buyer). Legacy invoices without supply_type fall back to
+      // which stored head carries the tax, then to the live-GSTIN derivation.
+      const isIGST = invoice.supply_type
+        ? invoice.supply_type === 'IGST'
+        : (parseFloat(invoice.igst_amount || 0) > 0
+           || (!parseFloat(invoice.cgst_amount || 0)
+               && rawItems.reduce((s, it) => s + (it.igstAmt || 0), 0) > 0));
+      // Item splits re-bucketed to that direction (rate + total tax preserved).
+      const allItems = rawItems.map(it => rebucketGstItem(it, isIGST));
       const finalAmt = invoice.final_amount != null ? parseFloat(invoice.final_amount) : (invoice.computed_total || 0);
       const subTotal = round2(allItems.reduce((s, it) => s + (it.total || 0), 0));
       const roundOff = round2(finalAmt - subTotal);
@@ -397,7 +429,11 @@ import { GST_STATE_CODES } from "../constants";
       // ── 3. Items table ──
       const itemRows = allItems.map((it, i) => {
         const gstAmt = (it.cgstAmt || 0) + (it.sgstAmt || 0) + (it.igstAmt || 0);
-        const rate = isIGST ? (it.igstRate || 0) : ((it.cgstRate || 0) + (it.sgstRate || 0));
+        // Per-line statutory rate, direction-independent. Deriving it from the
+        // CGST/SGST-vs-IGST split fields printed "(0%)" on EVERY line (worst on
+        // 0%/5% logistics — transport, accommodation, food) whenever the
+        // breakdown's live-GSTIN direction disagreed with the stored invoice.
+        const rate = it.gstRate != null ? it.gstRate : (isIGST ? (it.igstRate || 0) : ((it.cgstRate || 0) + (it.sgstRate || 0)));
         return [
           i + 1,
           it.description || '',
@@ -436,13 +472,36 @@ import { GST_STATE_CODES } from "../constants";
       const txCgst = round2(invoice.cgst_amount || 0);
       const txSgst = round2(invoice.sgst_amount || 0);
       const txIgst = round2(invoice.igst_amount || 0);
-      const blendedRate = txTaxable > 0 ? Math.round((round2(invoice.gst_amount || 0) / txTaxable) * 100) : 18;
       const taxRows = [];
-      if (isIGST) {
-        taxRows.push(['IGST', formatCurrencyPDF(txTaxable), `${blendedRate}%`, formatCurrencyPDF(txIgst)]);
+      // RATE-WISE summary from the stored gst_breakup (persisted at issue for
+      // GSTR-1): one row per slab, so an invoice mixing 18% equipment with
+      // 0%/5% logistics (transport / accommodation / food / travel) shows each
+      // slab at its true rate. The old single BLENDED rate (gst ÷ taxable)
+      // printed fictional figures like "CGST 8.6%" on the face of the invoice.
+      const breakup = (Array.isArray(invoice.gst_breakup) ? invoice.gst_breakup : [])
+        .filter(b => b && (b.taxable > 0 || b.cgst > 0 || b.sgst > 0 || b.igst > 0));
+      if (breakup.length) {
+        breakup.forEach(b => {
+          if (isIGST) {
+            taxRows.push([`IGST @ ${b.rate}%`, formatCurrencyPDF(b.taxable), `${b.rate}%`, formatCurrencyPDF(round2(b.igst || 0))]);
+          } else {
+            taxRows.push([`CGST @ ${b.rate / 2}%`, formatCurrencyPDF(b.taxable), `${b.rate / 2}%`, formatCurrencyPDF(round2(b.cgst || 0))]);
+            taxRows.push([`SGST @ ${b.rate / 2}%`, formatCurrencyPDF(b.taxable), `${b.rate / 2}%`, formatCurrencyPDF(round2(b.sgst || 0))]);
+          }
+        });
       } else {
-        taxRows.push(['CGST', formatCurrencyPDF(txTaxable), `${blendedRate / 2}%`, formatCurrencyPDF(txCgst)]);
-        taxRows.push(['SGST', formatCurrencyPDF(txTaxable), `${blendedRate / 2}%`, formatCurrencyPDF(txSgst)]);
+        // Legacy invoice without a stored breakup — blended fallback.
+        const blendedRate = txTaxable > 0 ? Math.round((round2(invoice.gst_amount || 0) / txTaxable) * 100) : 18;
+        if (isIGST) {
+          taxRows.push(['IGST', formatCurrencyPDF(txTaxable), `${blendedRate}%`, formatCurrencyPDF(txIgst)]);
+        } else {
+          taxRows.push(['CGST', formatCurrencyPDF(txTaxable), `${blendedRate / 2}%`, formatCurrencyPDF(txCgst)]);
+          taxRows.push(['SGST', formatCurrencyPDF(txTaxable), `${blendedRate / 2}%`, formatCurrencyPDF(txSgst)]);
+        }
+      }
+      // Tie-out row so the table visibly sums to the invoice's statutory figures.
+      if (breakup.length) {
+        taxRows.push(['Total', formatCurrencyPDF(txTaxable), '', formatCurrencyPDF(isIGST ? txIgst : round2(txCgst + txSgst))]);
       }
       const taxTableTop = y;
       autoTable(doc, {
