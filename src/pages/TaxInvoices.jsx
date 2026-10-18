@@ -1,4 +1,5 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import {
   Plus, Search, Edit, Trash2, FileText, X, CheckCircle,
   AlertCircle, Download, Receipt, ChevronDown, Zap, XCircle, Eye, CreditCard, FileCheck
@@ -266,6 +267,26 @@ const TaxInvoices = ({
     setForm({ ...initialForm, client_id: project.client_id, project_ids: [project.id] });
     setModalOpen(true);
   };
+
+  // Group Invoice handoff from the Projects page: same process, entered with the
+  // client + projects pre-selected. (Group Invoice used to stamp projects with an
+  // invoice number that had NO document behind it — invisible to GSTR-1, the
+  // portal and reminders. Now both buttons land in THIS form.)
+  const location = useLocation();
+  const navigate = useNavigate();
+  useEffect(() => {
+    const gi = location.state?.groupInvoice;
+    if (!gi || !gi.client_id || !Array.isArray(gi.project_ids) || gi.project_ids.length === 0) return;
+    navigate(location.pathname, { replace: true }); // consume — refresh/back must not reopen
+    if (!can(role, 'tax_invoices', 'create')) { addToast('Access denied.', 'error'); return; }
+    setEditingId(null);
+    setProjectSearch('');
+    setClientSearch('');
+    setActiveTab('invoices');
+    setForm({ ...initialForm, client_id: gi.client_id, project_ids: gi.project_ids });
+    setModalOpen(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location.state]);
 
   // ── helpers ────────────────────────────────────────────────────────────────
   const getOrgSettings = async () => {

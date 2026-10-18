@@ -257,7 +257,6 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
   // Bulk / Group Invoice state
   const [bulkInvoiceOpen, setBulkInvoiceOpen] = useState(false);
   const [bulkInvoiceSelected, setBulkInvoiceSelected] = useState(new Set());
-  const [bulkInvoiceForm, setBulkInvoiceForm] = useState({ invoice_no: '', invoice_date: new Date().toISOString().split('T')[0], invoice_status: 'Invoiced' });
   const [bulkFilter, setBulkFilter] = useState({ clientId: '', status: '', dateFrom: '', dateTo: '' });
 
   const [currentPage, setCurrentPage] = useState(1);
@@ -387,27 +386,30 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
     )[0];
   }, [selectedProject?.remarks]);
 
-  const handleBulkInvoiceApply = async () => {
-    if (!can(role, 'projects', 'edit')) return addToast('Access denied: insufficient permissions.', 'error');
+  // Group Invoice = the SAME process as Create Tax Invoice, entered from here.
+  // This used to stamp invoice_no/date/status onto the projects with NO
+  // tax_invoices document behind it — those "stamp-only" invoices were invisible
+  // to the GST register (GSTR-1 export, e-invoice), the client portal and
+  // payment reminders, and their amount could never be corrected because it was
+  // never stored. Now the selection hands off to the Tax Invoices page with the
+  // client + projects pre-filled; the real invoice flow does the numbering, GST
+  // split, snapshots AND stamps the projects — one code path, one truth.
+  const handleBulkInvoiceContinue = () => {
+    if (!can(role, 'tax_invoices', 'create')) return addToast('Access denied: you need tax-invoice create permission.', 'error');
     if (bulkInvoiceSelected.size === 0) return addToast('Select at least one project.', 'error');
-    if (!bulkInvoiceForm.invoice_no.trim()) return addToast('Enter an Invoice Number.', 'error');
-    if (!bulkInvoiceForm.invoice_date) return addToast('Enter an Invoice Date.', 'error');
-    const confirmed = await confirmDialog(`Apply invoice #${bulkInvoiceForm.invoice_no} to ${bulkInvoiceSelected.size} project(s)?`);
-    if (!confirmed) return;
-    const updates = [...bulkInvoiceSelected].map(id =>
-      updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'projects', id), {
-        invoice_status: bulkInvoiceForm.invoice_status,
-        invoice_no: bulkInvoiceForm.invoice_no.trim(),
-        invoice_date: bulkInvoiceForm.invoice_date,
-      })
-    );
-    await Promise.all(updates);
-    logAction('projects', 'bulk_invoice', 'multiple', bulkInvoiceForm, `${bulkInvoiceSelected.size} projects`);
+    const selected = [...bulkInvoiceSelected].map(id => projects.find(p => p.id === id)).filter(Boolean);
+    const clientIds = [...new Set(selected.map(p => p.client_id).filter(Boolean))];
+    if (clientIds.length !== 1) {
+      return addToast('A tax invoice is raised on ONE client — the selected projects belong to ' + (clientIds.length || 'no') + ' different clients. Filter by client and select again.', 'error');
+    }
+    const alreadyInvoiced = selected.filter(p => p.tax_invoice_id);
+    if (alreadyInvoiced.length > 0) {
+      return addToast(`${alreadyInvoiced.length} selected project(s) already carry a tax invoice (${alreadyInvoiced.map(p => p.project_name).slice(0, 3).join(', ')}…). Deselect them or cancel that invoice first.`, 'error');
+    }
     setBulkInvoiceOpen(false);
     setBulkInvoiceSelected(new Set());
-    setBulkInvoiceForm({ invoice_no: '', invoice_date: new Date().toISOString().split('T')[0], invoice_status: 'Invoiced' });
     setBulkFilter({ clientId: '', status: '', dateFrom: '', dateTo: '' });
-    addToast(`Invoice applied to ${updates.length} project(s).`, 'info');
+    navigate('/tax-invoices', { state: { groupInvoice: { client_id: clientIds[0], project_ids: selected.map(p => p.id) } } });
   };
 
   const handleSaveRemark = async (projectId, newRemark) => {
@@ -4069,24 +4071,12 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
       {/* ===== GROUP / BULK INVOICE MODAL ===== */}
       <Modal isOpen={bulkInvoiceOpen} onClose={() => { setBulkInvoiceOpen(false); setBulkFilter({ clientId: '', status: '', dateFrom: '', dateTo: '' }); }} title="Group Invoice — Update Multiple Projects">
         <div className="space-y-4">
-          <p className="text-sm text-slate-500">Assign a single invoice number and date to multiple projects at once. Useful when several events are billed under one consolidated invoice.</p>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div>
-              <label className="text-xs font-bold text-slate-700">Invoice Number <span className="text-red-500">*</span></label>
-              <input type="text" placeholder="e.g. INV-2024-001" className="w-full rounded border border-slate-300 p-2 text-sm text-black" value={bulkInvoiceForm.invoice_no} onChange={e => setBulkInvoiceForm(f => ({ ...f, invoice_no: e.target.value }))} />
-            </div>
-            <div>
-              <label className="text-xs font-bold text-slate-700">Invoice Date <span className="text-red-500">*</span></label>
-              <input type="date" className="w-full rounded border border-slate-300 p-2 text-sm text-black" value={bulkInvoiceForm.invoice_date} onChange={e => setBulkInvoiceForm(f => ({ ...f, invoice_date: e.target.value }))} />
-            </div>
-            <div>
-              <label className="text-xs font-bold text-slate-700">Status</label>
-              <select className="w-full rounded border border-slate-300 p-2 text-sm text-black" value={bulkInvoiceForm.invoice_status} onChange={e => setBulkInvoiceForm(f => ({ ...f, invoice_status: e.target.value }))}>
-                <option value="Invoiced">Invoiced</option>
-                <option value="Not Invoiced">Not Invoiced</option>
-              </select>
-            </div>
-          </div>
+          <p className="text-sm text-slate-500">
+            Club several shows into ONE tax invoice: pick the projects here, then continue to the
+            Tax Invoice form — the same process as <span className="font-semibold">Create Tax Invoice</span> —
+            where the invoice number, date, GST split and final amount are set. All selected
+            projects must belong to the same client.
+          </p>
           <div className="border-t pt-3">
             {/* Filters */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3">
@@ -4233,7 +4223,7 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
             <span className="text-sm text-slate-500">{bulkInvoiceSelected.size} project(s) selected</span>
             <div className="flex gap-2">
               <button onClick={() => setBulkInvoiceOpen(false)} className="px-4 py-2 rounded border border-slate-300 text-slate-600 hover:bg-slate-50 text-sm">Cancel</button>
-              <button onClick={handleBulkInvoiceApply} disabled={bulkInvoiceSelected.size === 0 || !bulkInvoiceForm.invoice_no.trim()} className="px-5 py-2 rounded bg-emerald-600 text-white hover:bg-emerald-700 text-sm font-semibold disabled:opacity-50">Apply to Selected</button>
+              <button onClick={handleBulkInvoiceContinue} disabled={bulkInvoiceSelected.size === 0} className="px-5 py-2 rounded bg-emerald-600 text-white hover:bg-emerald-700 text-sm font-semibold disabled:opacity-50">Continue → Create Tax Invoice</button>
             </div>
           </div>
         </div>
