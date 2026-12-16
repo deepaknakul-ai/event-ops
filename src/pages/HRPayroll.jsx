@@ -8,6 +8,7 @@ import { can } from '../utils/permissions';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import ExcelJS from 'exceljs';
+import { drawColumn } from '../utils/pdf/layout';
 
 const MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
 
@@ -331,16 +332,15 @@ const HRPayroll = ({ employees = [], timeLogs = [], penalties = [], payroll = []
     pdf.setTextColor(0);
 
     // Employee info
-    pdf.setFontSize(11);
-    pdf.text(`Employee: ${emp?.name || row.employeeId}`, 14, 44);
-    pdf.text(`Designation: ${emp?.designation || '-'}`, 14, 52);
-    pdf.text(`Hourly Rate: Rs. ${row.hourlyRate}`, 120, 44);
-    pdf.text(`Target Hours: ${row.targetHours}h`, 120, 52);
-    pdf.text(`Rate Mode: ${rateModeLabel}`, 120, 60);
+    const line = (text) => ({ text, size: 11, gap: 2 });
+    const infoBottom = Math.max(
+      drawColumn(pdf, [line(`Employee: ${emp?.name || row.employeeId}`), line(`Designation: ${emp?.designation || '-'}`)], 14, 42, 100),
+      drawColumn(pdf, [line(`Hourly Rate: Rs. ${row.hourlyRate}`), line(`Target Hours: ${row.targetHours}h`), line(`Rate Mode: ${rateModeLabel}`)], 120, 42, 76),
+    );
 
     // Main table
     autoTable(pdf, {
-      startY: 68,
+      startY: infoBottom + 2,
       head: [['Description', 'Value']],
       body: [
         ['Total Hours Worked', `${row.totalHours}h`],

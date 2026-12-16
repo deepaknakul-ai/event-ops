@@ -5,20 +5,19 @@
 // ─────────────────────────────────────────────────────────────────────────────
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import { drawColumn } from './layout';
 
 const num = (n) => Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const today = () => new Date().toLocaleDateString('en-IN');
 
 // Shared header: org name + statement title + generated date + FY/period.
 function header(doc, title, meta = {}) {
-  doc.setFontSize(14);
-  doc.text(String(meta.orgName || 'Financial Statement'), 14, 18);
-  doc.setFontSize(12);
-  doc.text(title, 14, 26);
-  doc.setFontSize(9);
   const scope = meta.fyLabel && meta.fyLabel !== 'all' ? `FY ${meta.fyLabel}` : 'All periods';
-  doc.text(`${scope}  ·  Generated ${today()}`, 14, 32);
-  return 40;
+  return drawColumn(doc, [
+    { text: meta.orgName || 'Financial Statement', size: 14 },
+    { text: title, size: 12, gap: 1 },
+    { text: `${scope}  ·  Generated ${today()}`, size: 9, gap: 1 },
+  ], 14, 18, 182) + 3;
 }
 
 function twoColTable(doc, startY, rows) {

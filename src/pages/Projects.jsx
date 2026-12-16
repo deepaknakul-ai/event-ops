@@ -35,6 +35,7 @@ import LocationPicker from '../components/LocationPicker';
 import ChallanValuePanel from '../components/ChallanValuePanel';
 import { can } from '../utils/permissions';
 import { useEmployeeLocations, isLocationLive } from '../utils/useEmployeeLocations';
+import { drawColumn } from '../utils/pdf/layout';
 
 // Commit-on-blur input. Types into LOCAL state (instant — no lag) and only calls
 // onCommit on blur / Enter, so a field wired to a Firestore write PER KEYSTROKE
@@ -1162,15 +1163,15 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
     
     // Job Sheet Header
     const addHeader = (title) => {
-        pdfDoc.setFontSize(18);
-        pdfDoc.text(title, 14, 20);
-        pdfDoc.setFontSize(10);
-        pdfDoc.text(`Project: ${selectedProject.project_name}`, 14, 30);
-        pdfDoc.text(`Client: ${clients.find(c=>c.id===selectedProject.client_id)?.name || '-'}`, 14, 35);
-        pdfDoc.text(`Venue: ${selectedProject.venue}`, 14, 40);
-        pdfDoc.text(`Dates: ${selectedProject.start_date} to ${selectedProject.end_date}`, 14, 45);
-        if (selectedProject.setup_date) pdfDoc.text(`Setup: ${selectedProject.setup_date}`, 14, 50);
-        return 60;
+        const line = (text) => ({ text, size: 10, gap: 0.5 });
+        return drawColumn(pdfDoc, [
+            { text: title, size: 18 },
+            { ...line(`Project: ${selectedProject.project_name}`), gap: 2 },
+            line(`Client: ${clients.find(c=>c.id===selectedProject.client_id)?.name || '-'}`),
+            line(`Venue: ${selectedProject.venue || '-'}`),
+            line(`Dates: ${selectedProject.start_date} to ${selectedProject.end_date}`),
+            selectedProject.setup_date && line(`Setup: ${selectedProject.setup_date}`),
+        ], 14, 20, pageWidth - 28) + 4;
     };
 
     if (type === 'pick_list') {

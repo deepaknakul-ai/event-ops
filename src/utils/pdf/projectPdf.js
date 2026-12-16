@@ -6,6 +6,10 @@ import * as XLSX from "@e965/xlsx";
 import { formatCurrencyPDF, getLogisticsLines, calculateLEDSignalPorts, getProjectGSTBreakdown, getProjectGrandTotal, getLogHours, getHourlyRateForDate, fmtDate } from "../helpers";
 import { LOGISTICS_TYPES } from "../constants";
 import { computeChallanValue, getChallanOverride, getConsignee, isReturnable } from "../challan";
+import {
+  BELOW_BANNER, clipText, drawBankPanel, drawColumn, drawLetterhead, drawPageBanner, drawPairs, drawPanel, drawText,
+  getDefaultBank, gstinLine, missingGstinNote
+} from "./layout";
 
 export const generateQuotationPDF = async (ctx) => {
   const { selectedProject, calculateProjectTotals, canViewProjectFinancials, clients, getOrgSettings, getProjectSalesGST, stateName, addToast } = ctx;
@@ -15,52 +19,31 @@ export const generateQuotationPDF = async (ctx) => {
     }
     const doc = new jsPDF();
     const org = await getOrgSettings();
-    const client = clients.find(c => c.id === selectedProject.client_id);
+    const client = getConsignee(selectedProject, clients.find(c => c.id === selectedProject.client_id));
     const pageWidth = doc.internal.pageSize.width;
+    const pageHeight = doc.internal.pageSize.height;
     const margin = 14;
-    let y = 20;
 
     // Header
-    if (org?.logo) {
-        try { doc.addImage(org.logo, 'JPEG', margin, 15, 25, 25); } catch (e) { console.warn("Logo add failed", e); }
-    }
-    doc.setFontSize(18);
-    doc.setFont("helvetica", "bold");
-    doc.text(org?.name || "Quotation", pageWidth - margin, 25, { align: 'right' });
-    doc.setFontSize(10);
-    doc.setFont("helvetica", "normal");
-    const orgAddr = doc.splitTextToSize(org?.address || "", 80);
-    doc.text(orgAddr, pageWidth - margin, 32, { align: 'right' });
-    y = 50;
+    let y = Math.max(drawLetterhead(doc, { ...org, name: org?.name || 'Quotation' }, { margin, y: 25, nameSize: 18 }) + 6, 50);
 
-    // Client & Project Details
-    doc.setFontSize(12);
-    doc.setFont("helvetica", "bold");
-    doc.text("Quote To:", margin, y);
-    y += 6;
-    doc.setFontSize(10);
-    doc.setFont("helvetica", "normal");
-    doc.text(client?.name || '', margin, y);
-    y += 5;
-    const clientAddr = doc.splitTextToSize(client?.address || "", 80);
-    doc.text(clientAddr, margin, y);
-    y += clientAddr.length * 5 + 2;
-    if (client?.gstin) doc.text(`GSTIN: ${client.gstin}`, margin, y);
+    // Client (left) and quote details (right)
+    const clientBottom = drawColumn(doc, [
+      { text: 'Quote To:', size: 12, style: 'bold' },
+      { text: client.name, size: 10 },
+      { text: client.address, size: 10 },
+      { text: gstinLine(client.gstin), size: 10 },
+    ], margin, y, 110);
+    const quoteBottom = drawColumn(doc, [
+      { text: `Quote #: ${selectedProject.id.slice(-6)}`, size: 10 },
+      { text: `Date: ${new Date().toLocaleDateString('en-IN')}`, size: 10 },
+    ], pageWidth - margin, y, 60, { align: 'right' });
 
-    doc.text(`Quote #: ${selectedProject.id.slice(-6)}`, pageWidth - margin, y - 15, { align: 'right' });
-    doc.text(`Date: ${new Date().toLocaleDateString()}`, pageWidth - margin, y - 10, { align: 'right' });
-    
-    y += 10;
-
-    doc.setFontSize(10);
-    doc.setFont("helvetica", "bold");
-    doc.text(`Subject: Quotation for ${selectedProject.project_name}`, margin, y);
-    y += 5;
-    doc.setFont("helvetica", "normal");
-    doc.text(`Venue: ${selectedProject.venue}`, margin, y);
-    y += 5;
-    doc.text(`Event Dates: ${selectedProject.start_date} to ${selectedProject.end_date}`, margin, y);
-    y += 10;
+    y = drawColumn(doc, [
+      { text: `Subject: Quotation for ${selectedProject.project_name}`, size: 10, style: 'bold' },
+      { text: `Venue: ${selectedProject.venue || '-'}`, size: 10 },
+      { text: `Event Dates: ${selectedProject.start_date} to ${selectedProject.end_date}`, size: 10 },
+    ], margin, Math.max(clientBottom, quoteBottom) + 4, pageWidth - margin * 2) + 4;
 
     const totals = calculateProjectTotals();
 
@@ -130,9 +113,9 @@ export const generateQuotationPDF = async (ctx) => {
             1: { cellWidth: 'auto' },
             2: { halign: 'center' },
             3: { halign: 'center' },
-            4: { halign: 'right' },
-            5: { halign: 'center' },
-            6: { halign: 'right' }
+            4: { halign: 'right', cellWidth: 27 },
+            5: { halign: 'center', cellWidth: 14 },
+            6: { halign: 'right', cellWidth: 29 }
         }
     });
 
@@ -229,13 +212,15 @@ export const generateQuotationPDF = async (ctx) => {
         doc.setFontSize(8);
         doc.setFont("helvetica", "normal");
         const terms = doc.splitTextToSize(org.po_terms, pageWidth - (margin * 2));
+        if (y + terms.length * 4 > pageHeight - 12) { doc.addPage(); y = 20; }
         doc.text(terms, margin, y);
         y += (terms.length * 4) + 10;
     }
 
     // Signature
-    doc.text("For " + (org?.name || "Your Company"), pageWidth - margin, y, { align: 'right' });
-    y += 20;
+    if (y + 30 > pageHeight - 8) { doc.addPage(); y = 20; }
+    doc.setFontSize(8);
+    y = drawText(doc, `For ${org?.name || 'Your Company'}`, pageWidth - margin, y, 100, { align: 'right' }) + 16;
     doc.text("Authorized Signatory", pageWidth - margin, y, { align: 'right' });
 
     const fileName = `Quotation_${selectedProject.project_name.replace(/\s/g, '_')}.pdf`;
@@ -357,16 +342,14 @@ export const generateQuotationPDF = async (ctx) => {
     const marginX = 14;
     let y = 18;
 
-    doc.setFontSize(16);
-    doc.setFont('helvetica', 'bold');
-    doc.text(org?.name || 'Final Project Report', marginX, y);
-    doc.setFontSize(9);
-    doc.setFont('helvetica', 'normal');
-    doc.text(`Project: ${selectedProject.project_name}`, marginX, y + 7);
-    doc.text(`Client: ${client?.name || '-'}`, marginX, y + 12);
-    doc.text(`Dates: ${selectedProject.start_date || '-'} to ${selectedProject.end_date || '-'}`, marginX, y + 17);
-    doc.text(`Generated: ${new Date().toLocaleDateString('en-IN')}`, pageWidth - marginX, y + 7, { align: 'right' });
-    y += 24;
+    const details = (pageWidth - marginX * 2) - 45;
+    y = drawColumn(doc, [
+      { text: org?.name || 'Final Project Report', size: 16, style: 'bold' },
+      { text: `Project: ${selectedProject.project_name}`, size: 9, width: details },
+      { text: `Client: ${client?.name || '-'}`, size: 9, width: details },
+      { text: `Dates: ${selectedProject.start_date || '-'} to ${selectedProject.end_date || '-'}`, size: 9, width: details },
+      { text: `Generated: ${new Date().toLocaleDateString('en-IN')}`, size: 9, width: details },
+    ], marginX, y, pageWidth - marginX * 2) + 2;
 
     autoTable(doc, {
       startY: y,
@@ -456,7 +439,9 @@ export const generateQuotationPDF = async (ctx) => {
       headStyles: { fillColor: [16, 185, 129] }
     });
 
-    doc.save(`Final_Report_${selectedProject.project_name.replace(/\s/g, '_')}.pdf`);
+    const fileName = `Final_Report_${selectedProject.project_name.replace(/\s/g, '_')}.pdf`;
+    if (!ctx.deliver) doc.save(fileName);
+    return { doc, filename: fileName };
   };
 
   export const generateTaxInvoicePDF = async (ctx) => {
@@ -468,7 +453,7 @@ export const generateQuotationPDF = async (ctx) => {
     try {
       const pdfDoc = new jsPDF();
       const org = await getOrgSettings();
-      const client = clients.find(c => c.id === selectedProject.client_id);
+      const client = getConsignee(selectedProject, clients.find(c => c.id === selectedProject.client_id));
       const pageWidth = pdfDoc.internal.pageSize.width;
       const pageH = pdfDoc.internal.pageSize.height;
       const margin = 14;
@@ -483,34 +468,17 @@ export const generateQuotationPDF = async (ctx) => {
 
       // --- draw compact header on pages 2+ ---
       const drawCompactHeader = () => {
-        const pg = pdfDoc.internal.getCurrentPageInfo().pageNumber;
-        if (pg === 1) return;
-        pdfDoc.setFillColor(30, 64, 175);
-        pdfDoc.rect(margin, 5, pageWidth - margin * 2, 16, 'F');
-        pdfDoc.setFontSize(10); pdfDoc.setFont('helvetica', 'bold'); pdfDoc.setTextColor(255, 255, 255);
-        pdfDoc.text(org?.name || 'Company', margin + 3, 14);
-        pdfDoc.text('TAX INVOICE', pageWidth / 2, 14, { align: 'center' });
-        pdfDoc.text(`${invNo}  |  ${invDate}`, pageWidth - margin - 2, 14, { align: 'right' });
-        pdfDoc.setTextColor(0, 0, 0);
+        if (pdfDoc.internal.getCurrentPageInfo().pageNumber === 1) return;
+        drawPageBanner(pdfDoc, { margin, color: [30, 64, 175], left: org?.name || 'Company', center: 'TAX INVOICE', right: `${invNo}  |  ${invDate}` });
       };
       const addNewPage = () => { pdfDoc.addPage(); drawCompactHeader(); return 32; };
 
-      let y = 12;
+      const makeRoom = (height, at) => (at + height > pageH - 14 ? addNewPage() : at);
 
       // --- PAGE 1 HEADER ---
-      if (org?.logo) { try { pdfDoc.addImage(org.logo, 'JPEG', margin, y, 25, 25); } catch(e) {} }
-      pdfDoc.setFontSize(15); pdfDoc.setFont('helvetica', 'bold'); pdfDoc.setTextColor(30, 64, 175);
-      pdfDoc.text(org?.name || 'Company', pageWidth - margin, y + 8, { align: 'right' });
-      pdfDoc.setFontSize(8); pdfDoc.setFont('helvetica', 'normal'); pdfDoc.setTextColor(80, 80, 80);
-      const orgAddrLines = pdfDoc.splitTextToSize(org?.address || '', 80);
-      pdfDoc.text(orgAddrLines, pageWidth - margin, y + 14, { align: 'right' });
-      let hY = y + 14 + orgAddrLines.length * 4;
-      if (org?.gstin) { pdfDoc.text(`GSTIN: ${org.gstin}`, pageWidth - margin, hY, { align: 'right' }); hY += 4; }
-      if (org?.phone) { pdfDoc.text(`Ph: ${org.phone}`, pageWidth - margin, hY, { align: 'right' }); }
-      pdfDoc.setTextColor(0, 0, 0);
+      let y = Math.max(drawLetterhead(pdfDoc, org, { margin, y: 20, nameColor: [30, 64, 175], textColor: [80, 80, 80] }) + 2, 44);
 
       // Title Banner
-      y = Math.max(hY + 6, 44);
       pdfDoc.setFillColor(30, 64, 175);
       pdfDoc.rect(margin, y, pageWidth - margin * 2, 10, 'F');
       pdfDoc.setFontSize(13); pdfDoc.setFont('helvetica', 'bold'); pdfDoc.setTextColor(255, 255, 255);
@@ -534,31 +502,21 @@ export const generateQuotationPDF = async (ctx) => {
       y += 4;
 
       // Bill To / Supply Info Box
-      pdfDoc.setDrawColor(200, 200, 220); pdfDoc.setLineWidth(0.3);
-      const boxH = 34;
-      pdfDoc.rect(margin, y, pageWidth - margin * 2, boxH, 'S');
-      // Split box vertically at center
-      const midX = margin + (pageWidth - margin * 2) / 2;
-      pdfDoc.setDrawColor(200, 200, 220); pdfDoc.line(midX, y, midX, y + boxH);
-
-      pdfDoc.setFontSize(8); pdfDoc.setFont('helvetica', 'bold'); pdfDoc.setTextColor(80, 80, 80);
-      pdfDoc.text('BILL TO', margin + 2, y + 5);
-      pdfDoc.setFont('helvetica', 'bold'); pdfDoc.setTextColor(0, 0, 0); pdfDoc.setFontSize(9);
-      pdfDoc.text(client?.name || '—', margin + 2, y + 11);
-      pdfDoc.setFont('helvetica', 'normal'); pdfDoc.setFontSize(8); pdfDoc.setTextColor(60, 60, 60);
-      const cAddr = pdfDoc.splitTextToSize(client?.address || '', 85);
-      pdfDoc.text(cAddr, margin + 2, y + 17);
-      if (client?.gstin) pdfDoc.text(`GSTIN: ${client.gstin}`, margin + 2, y + 17 + cAddr.length * 4);
-
-      pdfDoc.setFont('helvetica', 'bold'); pdfDoc.setFontSize(8); pdfDoc.setTextColor(80, 80, 80);
-      pdfDoc.text('SUPPLY DETAILS', midX + 2, y + 5);
-      pdfDoc.setFont('helvetica', 'normal'); pdfDoc.setFontSize(8); pdfDoc.setTextColor(60, 60, 60);
-      pdfDoc.text(`Project: ${selectedProject.project_name}`, midX + 2, y + 11);
-      pdfDoc.text(`Venue: ${selectedProject.venue || '—'}`, midX + 2, y + 16);
-      pdfDoc.text(`Period: ${selectedProject.start_date || '—'} to ${selectedProject.end_date || '—'}`, midX + 2, y + 21);
-      pdfDoc.text(`Place of Supply: ${gstBD.placeOfSupply || '—'} · ${isIGST ? 'IGST (Inter-State)' : 'CGST+SGST (Intra-State)'}`, midX + 2, y + 27);
-      pdfDoc.setTextColor(0, 0, 0);
-      y += boxH + 4;
+      const detail = (text) => ({ text, color: [60, 60, 60] });
+      const heading = (text) => ({ text, style: 'bold', color: [80, 80, 80] });
+      y = drawPanel(pdfDoc, {
+        x: margin, y, width: pageWidth - margin * 2, dividers: true, minHeight: 30, border: [200, 200, 220],
+        columns: [
+          [heading('BILL TO'), { text: client.name || '—', size: 9, style: 'bold', gap: 1 }, detail(client.address), detail(gstinLine(client.gstin))],
+          [
+            heading('SUPPLY DETAILS'),
+            { ...detail(`Project: ${selectedProject.project_name}`), gap: 1 },
+            detail(`Venue: ${selectedProject.venue || '—'}`),
+            detail(`Period: ${selectedProject.start_date || '—'} to ${selectedProject.end_date || '—'}`),
+            detail(`Place of Supply: ${gstBD.placeOfSupply || '—'} · ${isIGST ? 'IGST (Inter-State)' : 'CGST+SGST (Intra-State)'}`),
+          ],
+        ],
+      }) + 4;
 
       // --- ITEM TABLE ---
       const colHeaders = isIGST
@@ -590,6 +548,7 @@ export const generateQuotationPDF = async (ctx) => {
         head: [colHeaders],
         body: tableRows,
         theme: 'grid',
+        margin: { top: BELOW_BANNER },
         headStyles: { fillColor: [30, 64, 175], fontSize: 7.5, textColor: [255, 255, 255] },
         styles: { fontSize: 7.5, cellPadding: 1.8 },
         columnStyles: colStyles,
@@ -627,35 +586,15 @@ export const generateQuotationPDF = async (ctx) => {
       y = pdfDoc.lastAutoTable.finalY + 6;
 
       // --- BANK DETAILS ---
-      const banks = org?.bank_accounts || [];
-      const defBank = banks.find(b => b.id === org?.default_bank_id) || banks[0];
-      if (defBank) {
-        if (y + 32 > pageH - 14) { y = addNewPage(); }
-        pdfDoc.setFillColor(240, 245, 255); pdfDoc.setDrawColor(180, 200, 240); pdfDoc.setLineWidth(0.3);
-        pdfDoc.rect(margin, y, pageWidth - margin * 2, 28, 'FD');
-        pdfDoc.setFontSize(8.5); pdfDoc.setFont('helvetica', 'bold'); pdfDoc.setTextColor(30, 64, 175);
-        pdfDoc.text('Bank Details (for NEFT/RTGS)', margin + 3, y + 6);
-        pdfDoc.setFont('helvetica', 'normal'); pdfDoc.setTextColor(0, 0, 0); pdfDoc.setFontSize(8);
-        pdfDoc.text(`Bank: ${defBank.bank_name || ''}`, margin + 3, y + 12);
-        pdfDoc.text(`A/c No: ${defBank.account_number || ''}`, margin + 3, y + 17);
-        pdfDoc.text(`IFSC: ${defBank.ifsc || ''}`, margin + 3, y + 22);
-        pdfDoc.text(`A/c Name: ${defBank.account_name || org?.name || ''}`, pageWidth / 2, y + 12);
-        pdfDoc.text(`Branch: ${defBank.branch || ''}`, pageWidth / 2, y + 17);
-        y += 32;
-      }
+      const defBank = getDefaultBank(org);
+      if (defBank) y = drawBankPanel(pdfDoc, defBank, { title: 'Bank Details (for NEFT/RTGS)', margin, y, fallbackName: org?.name, makeRoom });
 
       // --- REMARKS ---
-      const invRemarks = selectedProject.invoice_remarks || '';
-      if (invRemarks) {
-        if (y + 16 > pageH - 10) { y = addNewPage(); }
-        pdfDoc.setFillColor(255, 249, 230); pdfDoc.setDrawColor(220, 180, 60); pdfDoc.setLineWidth(0.3);
-        pdfDoc.rect(margin, y, pageWidth - margin * 2, 14, 'FD');
-        pdfDoc.setFontSize(8); pdfDoc.setFont('helvetica', 'bold'); pdfDoc.setTextColor(120, 80, 0);
-        pdfDoc.text('Remarks:', margin + 2, y + 5);
-        pdfDoc.setFont('helvetica', 'normal'); pdfDoc.setTextColor(60, 40, 0);
-        const remarkLines = pdfDoc.splitTextToSize(invRemarks, pageWidth - margin * 2 - 20);
-        pdfDoc.text(remarkLines, margin + 22, y + 5);
-        y += 14 + (remarkLines.length - 1) * 4;
+      if (selectedProject.invoice_remarks) {
+        y = drawPanel(pdfDoc, {
+          x: margin, y, width: pageWidth - margin * 2, fill: [255, 249, 230], border: [220, 180, 60], makeRoom,
+          columns: [[{ text: 'Remarks:', style: 'bold', color: [120, 80, 0] }, { text: selectedProject.invoice_remarks, color: [60, 40, 0] }]],
+        }) + 5;
       }
 
       // --- TERMS ---
@@ -670,11 +609,15 @@ export const generateQuotationPDF = async (ctx) => {
         y += 4;
         pdfDoc.setFont('helvetica', 'normal'); pdfDoc.setTextColor(100, 100, 100);
         const termLines = pdfDoc.splitTextToSize(invoiceTerms, pageWidth - margin * 2);
+        y = makeRoom(termLines.length * 3.3, y);
+        pdfDoc.setFont('helvetica', 'normal'); pdfDoc.setFontSize(7.5); pdfDoc.setTextColor(100, 100, 100);
         pdfDoc.text(termLines, margin, y);
       }
 
       const safeName = (selectedProject.project_name || 'project').replace(/\s+/g, '_').replace(/[^a-zA-Z0-9_-]/g, '');
-      pdfDoc.save(`TaxInvoice_${invNo.replace(/\//g, '-')}_${safeName}.pdf`);
+      const fileName = `TaxInvoice_${invNo.replace(/\//g, '-')}_${safeName}.pdf`;
+      if (ctx.deliver) return { doc: pdfDoc, filename: fileName };
+      pdfDoc.save(fileName);
       logAction('projects', 'generate_tax_invoice_pdf', selectedProject.id, { invoice_no: invNo }, selectedProject.project_name);
     } catch (err) {
       console.error('Tax Invoice PDF Error:', err);
@@ -692,56 +635,31 @@ export const generateQuotationPDF = async (ctx) => {
     try {
       const pdfDoc = new jsPDF();
       const org = await getOrgSettings();
-      const client = clients.find(c => c.id === selectedProject.client_id);
+      const client = getConsignee(selectedProject, clients.find(c => c.id === selectedProject.client_id));
       const pageWidth = pdfDoc.internal.pageSize.width;
       const pageH = pdfDoc.internal.pageSize.height;
       const margin = 14;
-      const COMPACT_HEADER_H = 28; // height occupied by compact header on pages 2+
       const piDate = piData.date ? new Date(piData.date).toLocaleDateString('en-IN') : new Date().toLocaleDateString('en-IN');
       let y = 15;
 
       // ── Compact header drawn on every page except page 1 ──────────────────
       const drawCompactHeader = () => {
-        const currentPage = pdfDoc.internal.getCurrentPageInfo().pageNumber;
-        if (currentPage === 1) return;
-        pdfDoc.setFillColor(41, 51, 61);
-        pdfDoc.rect(margin, 5, pageWidth - margin * 2, 16, 'F');
-        pdfDoc.setFontSize(10);
-        pdfDoc.setFont('helvetica', 'bold');
-        pdfDoc.setTextColor(255, 255, 255);
-        pdfDoc.text(org?.name || 'Company', margin + 3, 14);
-        pdfDoc.text('PROFORMA INVOICE', pageWidth / 2, 14, { align: 'center' });
-        pdfDoc.text(`${piData.pi_no}  |  ${piDate}`, pageWidth - margin - 2, 14, { align: 'right' });
-        pdfDoc.setFontSize(8);
-        pdfDoc.setFont('helvetica', 'normal');
-        pdfDoc.text(selectedProject.project_name, pageWidth / 2, 20, { align: 'center' });
-        pdfDoc.setTextColor(0, 0, 0);
+        if (pdfDoc.internal.getCurrentPageInfo().pageNumber === 1) return;
+        drawPageBanner(pdfDoc, { margin, color: [41, 51, 61], left: org?.name || 'Company', center: 'PROFORMA INVOICE', right: `${piData.pi_no}  |  ${piDate}`, sub: selectedProject.project_name });
       };
 
       // Helper: add page + compact header, returns starting y for content
       const addNewPage = () => {
         pdfDoc.addPage();
         drawCompactHeader();
-        return COMPACT_HEADER_H + 2;
+        return BELOW_BANNER + 4;
       };
+      const makeRoom = (height, at) => (at + height > pageH - 12 ? addNewPage() : at);
 
       // ── PAGE 1 FULL HEADER ─────────────────────────────────────────────────
-      if (org?.logo) {
-        try { pdfDoc.addImage(org.logo, 'JPEG', margin, 10, 25, 25); } catch(e) { console.warn('Logo failed', e); }
-      }
-      pdfDoc.setFontSize(14);
-      pdfDoc.setFont('helvetica', 'bold');
-      pdfDoc.text(org?.name || 'Company', pageWidth - margin, 18, { align: 'right' });
-      pdfDoc.setFontSize(8);
-      pdfDoc.setFont('helvetica', 'normal');
-      const orgAddr = pdfDoc.splitTextToSize(org?.address || '', 80);
-      pdfDoc.text(orgAddr, pageWidth - margin, 24, { align: 'right' });
-      let orgInfoY = 24 + orgAddr.length * 4;
-      if (org?.gstin) { pdfDoc.text(`GSTIN: ${org.gstin}`, pageWidth - margin, orgInfoY, { align: 'right' }); orgInfoY += 4; }
-      if (org?.phone) { pdfDoc.text(`Ph: ${org.phone}`, pageWidth - margin, orgInfoY, { align: 'right' }); }
+      y = Math.max(drawLetterhead(pdfDoc, org, { margin, nameSize: 14 }) + 2, 46);
 
       // Title banner
-      y = Math.max(orgInfoY + 6, 46);
       pdfDoc.setFillColor(41, 51, 61);
       pdfDoc.rect(margin, y, pageWidth - margin * 2, 10, 'F');
       pdfDoc.setFontSize(13);
@@ -762,25 +680,17 @@ export const generateQuotationPDF = async (ctx) => {
       y += 6;
 
       // Client & Project Info box
-      pdfDoc.setDrawColor(200, 200, 200);
-      pdfDoc.setLineWidth(0.3);
-      pdfDoc.rect(margin, y, pageWidth - margin * 2, 28, 'S');
-      pdfDoc.setFontSize(8);
-      pdfDoc.setFont('helvetica', 'bold');
-      pdfDoc.text('Bill To:', margin + 2, y + 5);
-      pdfDoc.setFont('helvetica', 'normal');
-      pdfDoc.text(client?.name || '—', margin + 2, y + 10);
-      const cAddr = pdfDoc.splitTextToSize(client?.address || '', 85);
-      pdfDoc.text(cAddr, margin + 2, y + 15);
-      if (client?.gstin) pdfDoc.text(`GSTIN: ${client.gstin}`, margin + 2, y + 15 + cAddr.length * 4);
-      pdfDoc.setFont('helvetica', 'bold');
-      pdfDoc.text('Project:', pageWidth / 2, y + 5);
-      pdfDoc.setFont('helvetica', 'normal');
-      const projNameWrapped = pdfDoc.splitTextToSize(selectedProject.project_name, 80);
-      pdfDoc.text(projNameWrapped, pageWidth / 2, y + 10);
-      pdfDoc.text(`Venue: ${selectedProject.venue || '—'}`, pageWidth / 2, y + 18);
-      pdfDoc.text(`Event: ${selectedProject.start_date || ''} to ${selectedProject.end_date || ''}`, pageWidth / 2, y + 23);
-      y += 32;
+      y = drawPanel(pdfDoc, {
+        x: margin, y, width: pageWidth - margin * 2, minHeight: 24,
+        columns: [
+          [{ text: 'Bill To:', style: 'bold' }, { text: client.name || '—', gap: 1 }, { text: client.address }, { text: gstinLine(client.gstin) }],
+          [
+            { text: 'Project:', style: 'bold' }, { text: selectedProject.project_name, gap: 1 },
+            { text: `Venue: ${selectedProject.venue || '—'}` },
+            { text: `Event: ${selectedProject.start_date || ''} to ${selectedProject.end_date || ''}` },
+          ],
+        ],
+      }) + 4;
 
       // ── ITEMS TABLE ───────────────────────────────────────────────────────
       const snapshotItems = piData.items_snapshot || [];
@@ -815,9 +725,10 @@ export const generateQuotationPDF = async (ctx) => {
         head: [['#', 'Description', 'Qty', 'Days', 'Rate', 'GST %', 'Amount']],
         body: tableBody,
         theme: 'grid',
+        margin: { top: BELOW_BANNER },
         headStyles: { fillColor: [41, 51, 61], fontSize: 8 },
         styles: { fontSize: 8, cellPadding: 2 },
-        columnStyles: { 0: { cellWidth: 8 }, 2: { halign: 'center' }, 3: { halign: 'center' }, 4: { halign: 'right' }, 5: { halign: 'center' }, 6: { halign: 'right' } },
+        columnStyles: { 0: { cellWidth: 8 }, 2: { halign: 'center' }, 3: { halign: 'center' }, 4: { halign: 'right', cellWidth: 27 }, 5: { halign: 'center', cellWidth: 14 }, 6: { halign: 'right', cellWidth: 29 } },
         didDrawPage: () => { drawCompactHeader(); }
       });
       y = pdfDoc.lastAutoTable.finalY + 4;
@@ -845,6 +756,7 @@ export const generateQuotationPDF = async (ctx) => {
         startY: y,
         body: summaryBody,
         theme: 'plain',
+        margin: { top: BELOW_BANNER },
         styles: { fontSize: 9, cellPadding: 2 },
         columnStyles: { 0: { halign: 'right', fontStyle: 'bold', cellWidth: 120 }, 1: { halign: 'right', fontStyle: 'normal' } },
         didParseCell: (data) => {
@@ -860,34 +772,20 @@ export const generateQuotationPDF = async (ctx) => {
 
       // ── BANK DETAILS ──────────────────────────────────────────────────────
       if (y + 90 > pageH - 12) { y = addNewPage(); }
-      const banks = org?.bank_accounts || [];
-      const defBank = banks.find(b => b.id === org?.default_bank_id) || banks[0];
+      const defBank = getDefaultBank(org);
       if (defBank) {
-        pdfDoc.setFillColor(240, 245, 255);
-        pdfDoc.setDrawColor(180, 200, 240);
-        pdfDoc.setLineWidth(0.3);
-        pdfDoc.rect(margin, y, pageWidth - margin * 2, 30, 'FD');
-        pdfDoc.setFontSize(9);
-        pdfDoc.setFont('helvetica', 'bold');
-        pdfDoc.setTextColor(30, 60, 120);
-        pdfDoc.text('Payment Bank Details:', margin + 3, y + 6);
-        pdfDoc.setFont('helvetica', 'normal');
-        pdfDoc.setTextColor(0, 0, 0);
-        pdfDoc.setFontSize(8);
-        const colW = (pageWidth - margin * 2) / 2 - 4;
-        pdfDoc.text(`Bank: ${defBank.bank_name}`, margin + 3, y + 12);
-        pdfDoc.text(`A/C Name: ${defBank.account_name}`, margin + 3, y + 17);
-        pdfDoc.text(`A/C No: ${defBank.account_no}`, margin + 3, y + 22);
-        pdfDoc.text(`IFSC: ${defBank.ifsc}${defBank.branch ? `  |  Branch: ${defBank.branch}` : ''}`, margin + colW + 6, y + 12);
-        if (defBank.upi_id) pdfDoc.text(`UPI: ${defBank.upi_id}`, margin + colW + 6, y + 17);
-        y += 34;
+        y = drawBankPanel(pdfDoc, defBank, { title: 'Payment Bank Details:', margin, y, fallbackName: org?.name, makeRoom });
       } else {
         addToast('No bank account is saved, so this Proforma Invoice has no bank details. Add one in Admin Tools → Bank Account Details, then press Save Bank Settings.', 'info');
       }
 
+      const gstinNote = missingGstinNote(org, client);
+      if (gstinNote) addToast(gstinNote, 'info');
+
       // Notes
       if (piData.notes) {
-        if (y + 12 > pageH - 12) { y = addNewPage(); }
+        pdfDoc.setFontSize(8);
+        y = makeRoom(pdfDoc.splitTextToSize(`Notes: ${piData.notes}`, pageWidth - margin * 2).length * 4, y);
         pdfDoc.setFontSize(8);
         pdfDoc.setFont('helvetica', 'italic');
         pdfDoc.setTextColor(100, 100, 100);
@@ -922,7 +820,7 @@ export const generateQuotationPDF = async (ctx) => {
       pdfDoc.setFont('helvetica', 'normal');
       pdfDoc.setFontSize(8);
       pdfDoc.text('Authorized Signatory', margin, y + 20);
-      pdfDoc.text(`For ${org?.name || 'Company'}`, margin, y + 25);
+      drawText(pdfDoc, `For ${org?.name || 'Company'}`, margin, y + 25, 85);
       pdfDoc.line(pageWidth - margin - 60, y + 15, pageWidth - margin, y + 15);
       pdfDoc.text("Client's Signature & Acceptance", pageWidth - margin - 60, y + 20);
       y += 32;
@@ -930,9 +828,10 @@ export const generateQuotationPDF = async (ctx) => {
       // ── PAYMENT TERMS & CONDITIONS BOX ───────────────────────────────────
       const terms = piData.payment_terms || org?.payment_terms || '';
       if (terms) {
-        if (y + 20 > pageH - 12) { y = addNewPage(); }
+        pdfDoc.setFontSize(8);
         const termLines = pdfDoc.splitTextToSize(terms, pageWidth - margin * 2 - 8);
         const boxH = termLines.length * 4.5 + 14;
+        y = makeRoom(boxH, y);
         pdfDoc.setFillColor(255, 251, 235);
         pdfDoc.setDrawColor(210, 180, 80);
         pdfDoc.setLineWidth(0.4);
@@ -965,7 +864,7 @@ export const generateQuotationPDF = async (ctx) => {
           { align: 'right' }
         );
         pdfDoc.text(
-          `${piData.pi_no}  |  ${selectedProject.project_name}`,
+          clipText(pdfDoc, `${piData.pi_no}  |  ${selectedProject.project_name}`, pageWidth - margin * 2 - 25),
           margin,
           pageH - 4
         );
@@ -1015,21 +914,12 @@ export const generateQuotationPDF = async (ctx) => {
             } catch (e) { console.warn("Logo add failed", e); }
         }
 
-        pdfDoc.setFontSize(16);
-        pdfDoc.setFont("helvetica", "bold");
-        pdfDoc.text(orgSettings?.name || "RENTAL OPS", 45, 18);
-
-        pdfDoc.setFontSize(9);
-        pdfDoc.setFont("helvetica", "normal");
-        const addrLines = pdfDoc.splitTextToSize(orgSettings?.address || "", 100);
-        pdfDoc.text(addrLines, 45, 24);
-
-        let headerY = 24 + (addrLines.length * 4);
-        if (orgSettings?.gstin) pdfDoc.text(`GSTIN: ${orgSettings.gstin}`, 45, headerY);
-        if (orgSettings?.pan) pdfDoc.text(`PAN: ${orgSettings.pan}`, 100, headerY);
-
-        // Ensure we start below the header
-        y = Math.max(y + 25, headerY + 10);
+        const headerBottom = drawColumn(pdfDoc, [
+            { text: orgSettings?.name || "RENTAL OPS", size: 16, style: 'bold' },
+            { text: orgSettings?.address, size: 9 },
+            { text: `${gstinLine(orgSettings?.gstin)}${orgSettings?.pan ? `     PAN: ${orgSettings.pan}` : ''}`, size: 9 },
+        ], 45, 18, 80);
+        y = Math.max(40, headerBottom + 1);
 
         // Title
         pdfDoc.setFontSize(14);
@@ -1050,32 +940,31 @@ export const generateQuotationPDF = async (ctx) => {
         const transport = challanData.transport || {};
 
         // Left: Consignee
-        pdfDoc.setFontSize(10);
-        pdfDoc.setFont("helvetica", "bold");
-        pdfDoc.text(isReturn ? "Received From (Client):" : "Consignee (Client):", 14, y);
-        pdfDoc.setFont("helvetica", "normal");
-        pdfDoc.text(consignee.name || '-', 14, y + 5);
-        const clientAddr = pdfDoc.splitTextToSize(consignee.address || "Address not available", 80);
-        pdfDoc.text(clientAddr, 14, y + 10);
-        if (consignee.gstin) pdfDoc.text(`GSTIN: ${consignee.gstin}`, 14, y + 10 + (clientAddr.length * 4) + 2);
+        const consigneeBottom = drawColumn(pdfDoc, [
+            { text: isReturn ? "Received From (Client):" : "Consignee (Client):", size: 10, style: 'bold' },
+            { text: consignee.name || '-', size: 10 },
+            { text: consignee.address || "Address not available", size: 10 },
+            { text: gstinLine(consignee.gstin), size: 10 },
+        ], 14, y, 90);
 
         // Right: Transport & Project
-        pdfDoc.text(`Project: ${selectedProject?.project_name || '-'}`, 110, y);
-        pdfDoc.text(`Venue: ${selectedProject?.venue || '-'}`, 110, y + 5);
-        pdfDoc.text(isReturn ? `Return To: ${orgSettings?.address ? 'Warehouse / Office' : 'Warehouse'}` : `Dispatch To: ${transport.dispatch_address || selectedProject?.venue || '-'}`, 110, y + 10);
+        const returnTo = orgSettings?.address ? 'Warehouse / Office' : 'Warehouse';
+        const projectBottom = drawColumn(pdfDoc, [
+            { text: `Project: ${selectedProject?.project_name || '-'}`, size: 10 },
+            { text: `Venue: ${selectedProject?.venue || '-'}`, size: 10 },
+            { text: isReturn ? `Return To: ${returnTo}` : `Dispatch To: ${transport.dispatch_address || selectedProject?.venue || '-'}`, size: 10 },
+        ], 110, y, pageWidth - 14 - 110);
 
-        // Calculate Y based on address height to avoid overlap
-        y = Math.max(y + 25, y + 10 + (clientAddr.length * 4) + 10);
-
-        pdfDoc.rect(14, y, pageWidth - 28, 18);
-        pdfDoc.setFontSize(9);
-        pdfDoc.text(`Transport Mode: ${transport.mode || '-'}`, 16, y + 6);
-        pdfDoc.text(`Vehicle No: ${transport.vehicle_no || '-'}`, 80, y + 6);
-        pdfDoc.text(`E-Way Bill: ${transport.eway_bill || '-'}`, 150, y + 6);
-        pdfDoc.text(`Driver: ${transport.driver_name || '-'} (${transport.driver_mobile || '-'})`, 16, y + 12);
+        y = drawPanel(pdfDoc, {
+            x: 14, y: Math.max(consigneeBottom, projectBottom) + 1, width: pageWidth - 28, border: [0, 0, 0],
+            columns: [
+                [{ text: `Transport Mode: ${transport.mode || '-'}`, size: 9 }, { text: `Driver: ${transport.driver_name || '-'} (${transport.driver_mobile || '-'})`, size: 9, gap: 1 }],
+                [{ text: `Vehicle No: ${transport.vehicle_no || '-'}`, size: 9 }],
+                [{ text: `E-Way Bill: ${transport.eway_bill || '-'}`, size: 9 }],
+            ],
+        }) + 6;
 
         // --- Inventory Table ---
-        y += 25;
         const marks = value.lines.map(l => isReturnable(l, inventory.find(inv => inv.id === l.item_id)));
         const rows = value.lines.map((l, idx) => {
             const invItem = inventory.find(inv => inv.id === l.item_id);
@@ -1170,7 +1059,7 @@ export const generateQuotationPDF = async (ctx) => {
         } else {
             declaration = ['1. The goods are being transported for project execution.', '2. The items on this challan are not returnable.'];
         }
-        makeRoom(36);
+        makeRoom(42);
         pdfDoc.setFontSize(8);
         pdfDoc.text("Declaration:", 14, finalY);
         pdfDoc.text(declaration[0], 14, finalY + 5);
@@ -1179,10 +1068,13 @@ export const generateQuotationPDF = async (ctx) => {
         pdfDoc.setLineWidth(0.5);
         pdfDoc.line(14, finalY + 25, 80, finalY + 25);
         pdfDoc.text("Authorized Signatory", 14, finalY + 30);
-        pdfDoc.text(`For ${orgSettings?.name || 'Company'}`, 14, finalY + 34);
+        drawText(pdfDoc, `For ${orgSettings?.name || 'Company'}`, 14, finalY + 34, 90);
 
         pdfDoc.line(pageWidth - 90, finalY + 25, pageWidth - 14, finalY + 25);
         pdfDoc.text(isReturn ? "Sender's Signature (Client)" : "Receiver's Signature & Stamp", pageWidth - 90, finalY + 30);
+
+        const gstinNote = missingGstinNote(orgSettings, consignee);
+        if (gstinNote) notify(gstinNote, 'info');
 
         const filename = `${isReturn ? 'Return' : 'Delivery'}_Challan_${displayChallanNo.replace(/\//g, '-')}.pdf`;
         if (!ctx.deliver) pdfDoc.save(filename);
@@ -1282,7 +1174,7 @@ export const generateManagementReportPDF = async (ctx) => {
       doc.rect(mX, 6, pageW - mX * 2, 12, 'F');
       doc.setFontSize(9); doc.setFont('helvetica', 'bold'); doc.setTextColor(255, 255, 255);
       doc.text('Project Management Report', mX + 3, 14);
-      doc.text(selectedProject.project_name || '', pageW - mX - 3, 14, { align: 'right' });
+      doc.text(clipText(doc, selectedProject.project_name, 110), pageW - mX - 3, 14, { align: 'right' });
       doc.setTextColor(0, 0, 0); doc.setFont('helvetica', 'normal');
     };
     const sectionTitle = (title, yy) => {
@@ -1298,26 +1190,18 @@ export const generateManagementReportPDF = async (ctx) => {
     // ── Title block ──
     let y = 16;
     if (org?.logo) { try { doc.addImage(org.logo, 'JPEG', mX, y - 4, 22, 22); } catch (e) { /* no logo */ } }
-    doc.setFontSize(15); doc.setFont('helvetica', 'bold'); doc.setTextColor(37, 99, 235);
-    doc.text(org?.name || 'Company', pageW - mX, y + 3, { align: 'right' });
-    doc.setTextColor(0, 0, 0);
-    doc.setFontSize(13); doc.setFont('helvetica', 'bold');
-    doc.text('PROJECT MANAGEMENT REPORT', mX + (org?.logo ? 26 : 0), y + 4);
-    y += 13;
+    const titleX = mX + (org?.logo ? 26 : 0);
+    y = Math.max(drawColumn(doc, [
+      { text: org?.name || 'Company', size: 15, style: 'bold', color: [37, 99, 235] },
+      { text: 'PROJECT MANAGEMENT REPORT', size: 13, style: 'bold', gap: 1 },
+    ], titleX, y + 3, pageW - mX - titleX), org?.logo ? 36 : 0);
     doc.setDrawColor(200); doc.line(mX, y, pageW - mX, y); y += 6;
 
     doc.setFontSize(9);
-    const leftInfo = [['Project', selectedProject.project_name || '—'], ['Client', client?.name || '—'], ['Venue', selectedProject.venue || '—']];
-    const rightInfo = [['Status', selectedProject.status || '—'], ['Period', `${fmtDate(selectedProject.start_date)} - ${fmtDate(selectedProject.end_date)}`], ['Generated', new Date().toLocaleDateString('en-IN')]];
-    leftInfo.forEach(([k, v], i) => {
-      doc.setFont('helvetica', 'bold'); doc.text(`${k}:`, mX, y + i * 5);
-      doc.setFont('helvetica', 'normal'); doc.text(String(v), mX + 18, y + i * 5);
-    });
-    rightInfo.forEach(([k, v], i) => {
-      doc.setFont('helvetica', 'bold'); doc.text(`${k}:`, pageW / 2, y + i * 5);
-      doc.setFont('helvetica', 'normal'); doc.text(String(v), pageW / 2 + 22, y + i * 5);
-    });
-    y += 3 * 5 + 4;
+    const leftInfo = [['Project', selectedProject.project_name], ['Client', client?.name], ['Venue', selectedProject.venue]];
+    const rightInfo = [['Status', selectedProject.status], ['Period', `${fmtDate(selectedProject.start_date)} - ${fmtDate(selectedProject.end_date)}`], ['Generated', new Date().toLocaleDateString('en-IN')]];
+    const half = (pageW - mX * 2) / 2;
+    y = Math.max(drawPairs(doc, leftInfo, mX, y, 18, half - 4), drawPairs(doc, rightInfo, pageW / 2, y, 22, half)) + 4;
 
     // ── Lifecycle strip ──
     if (lifecycle && Array.isArray(lifecycle.stages)) {
@@ -1345,6 +1229,7 @@ export const generateManagementReportPDF = async (ctx) => {
     const received = (payments || []).filter(p => p.project_id === selectedProject.id).reduce((s, p) => s + parseFloat(p.amount || 0), 0);
     const outstanding = grand - received;
     autoTable(doc, {
+      margin: { top: 24 },
       startY: y,
       head: [['Financial Summary', 'Amount']],
       body: [
@@ -1379,6 +1264,7 @@ export const generateManagementReportPDF = async (ctx) => {
     const itemQty = items.reduce((s, it) => s + (parseInt(it.qty) || 0), 0);
     const itemsTotal = items.reduce((s, it) => s + (it.total || 0), 0);
     autoTable(doc, {
+      margin: { top: 24 },
       startY: y,
       head: [['Equipment / Item', 'Qty', 'Days', 'Rate', 'Value']],
       body: itemRows.length ? itemRows : [['No equipment allocated', '', '', '', '']],
@@ -1395,6 +1281,7 @@ export const generateManagementReportPDF = async (ctx) => {
     const vRows = (outsourcingRows || []).map(r => [r.vendor, r.item, r.qty, r.days, formatCurrencyPDF(r.base), `${r.gstRate}%`, formatCurrencyPDF(r.total)]);
     const vTotal = (outsourcingRows || []).reduce((s, r) => s + (r.total || 0), 0);
     autoTable(doc, {
+      margin: { top: 24 },
       startY: y,
       head: [['Vendor', 'Item', 'Qty', 'Days', 'Base', 'GST%', 'Total']],
       body: vRows.length ? vRows : [['No outsourcing', '', '', '', '', '', '']],
@@ -1450,6 +1337,7 @@ export const generateManagementReportPDF = async (ctx) => {
     const totWorked = Array.from(hrMap.values()).reduce((s, m) => s + m.worked, 0);
     const totalLabour = Array.from(hrMap.values()).reduce((s, m) => s + m.cost, 0);
     autoTable(doc, {
+      margin: { top: 24 },
       startY: y,
       head: [['Employee', 'Days', 'Hrs On-Site', 'Hrs Worked', 'Rate/Hr', 'Cost to Project']],
       body: hrRows.length ? hrRows : [['No staff deployed', '', '', '', '', '']],
@@ -1479,6 +1367,7 @@ export const generateManagementReportPDF = async (ctx) => {
       c.transport?.vehicle_no || '—',
     ]);
     autoTable(doc, {
+      margin: { top: 24 },
       startY: y,
       head: [['Challan No', 'Type', 'Date', '# Items', 'Vehicle']],
       body: chRows.length ? chRows : [['No challans issued', '', '', '', '']],
@@ -1497,6 +1386,7 @@ export const generateManagementReportPDF = async (ctx) => {
     const exRows = (expenseByEmployeeCategory || []).map(r => [r.employee, r.category, formatCurrencyPDF(r.total)]);
     const exTotal = (expenseByEmployeeCategory || []).reduce((s, r) => s + (r.total || 0), 0);
     autoTable(doc, {
+      margin: { top: 24 },
       startY: y,
       head: [['Employee', 'Category', 'Amount']],
       body: exRows.length ? exRows : [['No expenses recorded', '', '']],

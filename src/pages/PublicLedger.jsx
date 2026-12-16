@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useLocation, useParams } from 'react-router-dom';
 import { getFunctions, httpsCallable } from 'firebase/functions';
-import { formatCurrency, getProjectGrandTotal, isProjectInvoiced, publicAppId, isActiveTaxInvoice } from '../utils/helpers';
+import { formatCurrency, formatCurrencyPDF, getProjectGrandTotal, isProjectInvoiced, publicAppId, isActiveTaxInvoice } from '../utils/helpers';
 import { buildClientBillingRows } from '../utils/clientBilling';
 import { getOutsourcingCost } from '../utils/accounting';
 import { LoadingSpinner } from '../components/Shared';
@@ -9,6 +9,7 @@ import { FileText, X, ChevronDown, ChevronUp, Receipt, ChevronRight, Image as Im
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import * as XLSX from '@e965/xlsx';
+import { drawColumn } from '../utils/pdf/layout';
 
 const PublicLedger = () => {
   const { token } = useParams();
@@ -509,6 +510,8 @@ const PublicLedger = () => {
   const exportDetailPDF = (p) => {
     if (!p) return;
     const d = new jsPDF();
+    // PDF fonts have no rupee sign, so amounts here print as "Rs.".
+    const fmtAmt = (v) => formatCurrencyPDF(parseFloat(v) || 0);
     const { items, equipTotal, logistics, logTotal, pos, poTotal, reimbursable, reimbTotal } = getDetailSections(p);
     const grandTotal = equipTotal + logTotal + poTotal + reimbTotal;
     let y = 14;
@@ -517,14 +520,14 @@ const PublicLedger = () => {
     if (orgSettings?.logo) {
       try { d.addImage(orgSettings.logo, orgSettings.logo.startsWith('data:image/jpeg') ? 'JPEG' : 'PNG', 160, y - 4, 30, 20); } catch {}
     }
-    d.setFontSize(14); d.setFont(undefined, 'bold');
-    d.text(org, 14, y); y += 7;
-    d.setFontSize(11); d.setFont(undefined, 'normal');
-    d.text('Project Cost Breakdown', 14, y); y += 6;
-    d.setFontSize(9);
-    d.text(`Project: ${p.project_name}`, 14, y); y += 5;
-    d.text(`Client: ${client?.name || ''}  |  Period: ${fmtD(p.start_date)} – ${fmtD(p.end_date)}`, 14, y); y += 5;
-    d.text(`Generated: ${new Date().toLocaleDateString('en-IN')}`, 14, y); y += 5;
+    const besideLogo = orgSettings?.logo ? 140 : 182;
+    y = drawColumn(d, [
+      { text: org, size: 14, style: 'bold' },
+      { text: 'Project Cost Breakdown', size: 11, gap: 1 },
+      { text: `Project: ${p.project_name}`, size: 9, gap: 1 },
+      { text: `Client: ${client?.name || ''}  |  Period: ${fmtD(p.start_date)} – ${fmtD(p.end_date)}`, size: 9, gap: 1 },
+      { text: `Generated: ${new Date().toLocaleDateString('en-IN')}`, size: 9, gap: 1 },
+    ], 14, y, besideLogo) + 1;
 
     if (items.length > 0) {
       d.setFontSize(10); d.setFont(undefined, 'bold'); d.text('Equipment / Services', 14, y + 4); y += 2;
@@ -586,20 +589,19 @@ const PublicLedger = () => {
   const exportPDF = () => {
     if (exportRows.length === 0) return alert('No data to export');
     const doc = new jsPDF();
-    doc.setFontSize(16);
-    doc.text(orgSettings?.name || 'Ledger Statement', 14, 18);
     if (orgSettings?.logo) {
       try {
         const logoType = orgSettings.logo.startsWith('data:image/jpeg') ? 'JPEG' : 'PNG';
         doc.addImage(orgSettings.logo, logoType, 160, 10, 30, 20);
       } catch (e) { console.warn('Logo render failed', e); }
     }
-    doc.setFontSize(12);
-    doc.text('Ledger Statement', 14, 26);
-    doc.setFontSize(10);
-    doc.text(`Generated: ${new Date().toLocaleDateString()}`, 14, 32);
-    if (client) doc.text(`Party: ${client.name} (${client.type})`, 14, 38);
-    if (fyFilter !== 'ALL') doc.text(`Financial Year: FY ${fyFilter}`, 14, 44);
+    const startY = drawColumn(doc, [
+      { text: orgSettings?.name || 'Ledger Statement', size: 16 },
+      { text: 'Ledger Statement', size: 12, gap: 1 },
+      { text: `Generated: ${new Date().toLocaleDateString('en-IN')}`, size: 10, gap: 1 },
+      client && { text: `Party: ${client.name} (${client.type})`, size: 10, gap: 1 },
+      fyFilter !== 'ALL' && { text: `Financial Year: FY ${fyFilter}`, size: 10, gap: 1 },
+    ], 14, 18, orgSettings?.logo ? 140 : 182) + 1;
 
     const headers = ['Date', 'Description', 'Debit', 'Credit', 'Balance'];
     const data = exportRows.map(row => headers.map(h =>
@@ -609,7 +611,7 @@ const PublicLedger = () => {
     autoTable(doc, {
       head: [headers],
       body: data,
-      startY: fyFilter !== 'ALL' ? 50 : 44,
+      startY,
       didParseCell: ({ row: r, cell }) => {
         if (r.raw?.[1]?.toString()?.startsWith('Balance Carried Forward')) {
           cell.styles.fillColor = [255, 251, 235];

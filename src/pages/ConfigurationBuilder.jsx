@@ -7,6 +7,7 @@ import { Plus, Trash2, Edit, Save, X, Search, Copy, Package, Zap, Weight, Monito
 import { CATEGORIES } from '../utils/constants';
 import { calculateWallSpecs, LEDTileModel } from '../utils/helpers';
 import { can } from '../utils/permissions';
+import { drawColumn, gstinLine } from '../utils/pdf/layout';
 
 // Category grouping for intelligent analysis
 const CATEGORY_GROUPS = {
@@ -558,11 +559,9 @@ const ConfigurationBuilder = ({ configurations = [], inventory = [], clients = [
 
       // --- Header ---
       if (org.logo) { try { pdfDoc.addImage(org.logo, 'JPEG', 14, 10, 22, 22); } catch (_) {} }
-      pdfDoc.setFontSize(15); pdfDoc.setFont('helvetica', 'bold');
-      pdfDoc.text(org.name || 'RENTAL OPS', org.logo ? 40 : 14, 20);
-      pdfDoc.setFontSize(8); pdfDoc.setFont('helvetica', 'normal');
-      if (org.address) { const al = pdfDoc.splitTextToSize(org.address, 100); pdfDoc.text(al, org.logo ? 40 : 14, 25); }
-      if (org.gstin) pdfDoc.text('GSTIN: ' + org.gstin, org.logo ? 40 : 14, org.address ? 33 : 25);
+      const orgBottom = drawColumn(pdfDoc, [
+        { text: org.name || 'RENTAL OPS', size: 15, style: 'bold' }, { text: org.address }, { text: gstinLine(org.gstin) },
+      ], org.logo ? 40 : 14, 20, org.logo ? 80 : 106);
 
       pdfDoc.setFontSize(13); pdfDoc.setFont('helvetica', 'bold');
       pdfDoc.text('EQUIPMENT CONFIGURATION', pw - 14, 20, { align: 'right' });
@@ -570,19 +569,15 @@ const ConfigurationBuilder = ({ configurations = [], inventory = [], clients = [
       pdfDoc.text('Technical Specification Sheet', pw - 14, 25, { align: 'right' });
       pdfDoc.text('Date: ' + new Date().toLocaleDateString('en-IN'), pw - 14, 30, { align: 'right' });
 
-      y = 40;
+      y = Math.max(40, orgBottom + 1);
       pdfDoc.setLineWidth(0.5); pdfDoc.line(14, y, pw - 14, y); y += 6;
 
       // --- Config & Client Info ---
-      pdfDoc.setFontSize(10); pdfDoc.setFont('helvetica', 'bold');
-      pdfDoc.text('Configuration: ' + (config.config_name || '-'), 14, y);
-      y += 5;
-      pdfDoc.setFont('helvetica', 'normal'); pdfDoc.setFontSize(9);
-      if (config.client_name) { pdfDoc.text('Client: ' + config.client_name, 14, y); y += 4; }
-      if (config.venue) { pdfDoc.text('Venue: ' + config.venue, 14, y); y += 4; }
-      if (config.event_type) { pdfDoc.text('Event Type: ' + config.event_type, 14, y); y += 4; }
-      if (config.description) { const dl = pdfDoc.splitTextToSize('Description: ' + config.description, pw - 28); pdfDoc.text(dl, 14, y); y += dl.length * 4; }
-      y += 4;
+      const info = (label, value) => value && { text: `${label}: ${value}`, size: 9 };
+      y = drawColumn(pdfDoc, [
+        { text: `Configuration: ${config.config_name || '-'}`, size: 10, style: 'bold' },
+        info('Client', config.client_name), info('Venue', config.venue), info('Event Type', config.event_type), info('Description', config.description),
+      ], 14, y, pw - 28) + 4;
 
       // --- Analysis ---
       const a = analyzeItems(config.items || []);

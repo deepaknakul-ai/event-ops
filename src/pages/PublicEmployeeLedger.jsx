@@ -7,6 +7,7 @@ import { FileText, Wallet, TrendingUp, IndianRupee } from 'lucide-react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import * as XLSX from '@e965/xlsx';
+import { drawColumn } from '../utils/pdf/layout';
 
 const PublicEmployeeLedger = () => {
   const { token } = useParams();
@@ -180,22 +181,19 @@ const PublicEmployeeLedger = () => {
   const exportPDF = () => {
     if (exportRows.length === 0) return alert('No data to export');
     const pdfDoc = new jsPDF();
-    pdfDoc.setFontSize(16);
-    pdfDoc.text(orgSettings?.name || 'Payment Statement', 14, 18);
     if (orgSettings?.logo) {
       try {
         const logoType = orgSettings.logo.startsWith('data:image/jpeg') ? 'JPEG' : 'PNG';
         pdfDoc.addImage(orgSettings.logo, logoType, 160, 10, 30, 20);
       } catch (e) { console.warn('Logo render failed', e); }
     }
-    pdfDoc.setFontSize(12);
-    pdfDoc.text('Employee Payment Statement', 14, 26);
-    pdfDoc.setFontSize(10);
-    pdfDoc.text(`Employee: ${employee?.name}`, 14, 34);
-    pdfDoc.text(`Generated: ${new Date().toLocaleDateString('en-IN')}`, 14, 40);
-    if (fyFilter !== 'ALL') pdfDoc.text(`Financial Year: FY ${fyFilter}`, 14, 46);
-
-    let startY = fyFilter !== 'ALL' ? 52 : 46;
+    let startY = drawColumn(pdfDoc, [
+      { text: orgSettings?.name || 'Payment Statement', size: 16 },
+      { text: 'Employee Payment Statement', size: 12, gap: 1 },
+      { text: `Employee: ${employee?.name}`, size: 10, gap: 2 },
+      { text: `Generated: ${new Date().toLocaleDateString('en-IN')}`, size: 10, gap: 1 },
+      fyFilter !== 'ALL' && { text: `Financial Year: FY ${fyFilter}`, size: 10, gap: 1 },
+    ], 14, 18, orgSettings?.logo ? 140 : 182) + 1;
 
     // Summary box
     pdfDoc.setFillColor(245, 247, 250);
@@ -203,7 +201,7 @@ const PublicEmployeeLedger = () => {
     pdfDoc.setFontSize(9);
     pdfDoc.text(`Payouts: ${currentSummary.payouts.toFixed(2)}`, 18, startY + 8);
     pdfDoc.text(`Advances: ${currentSummary.advances.toFixed(2)}`, 80, startY + 8);
-    pdfDoc.text(`Payments Received (incl. salary): ${currentSummary.total.toFixed(2)}`, 140, startY + 8);
+    pdfDoc.text(`Payments Received (incl. salary): ${currentSummary.total.toFixed(2)}`, 192, startY + 8, { align: 'right' });
     startY += 24;
 
     const headers = ['Date', 'Description', 'Type', 'Amount', 'Running Total'];

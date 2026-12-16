@@ -12,6 +12,7 @@ import { Modal, ConfirmDeleteModal } from '../components/Shared';
 import { formatCurrency, hashPassword, normalizeHourlyRateHistory, getHourlyRateForDate, generateSecureToken, publicLink } from '../utils/helpers';
 import { ROLE_LABELS, ROLE_COLOR, can } from '../utils/permissions';
 import { upsertPartyAccount } from '../utils/partyAccounts';
+import { clipText } from '../utils/pdf/layout';
 
 const Employees = ({ employees, role, db, appId, advances = [], logAction }) => {
   const canTrack = can(role, 'tracking', 'view');
@@ -375,16 +376,17 @@ const Employees = ({ employees, role, db, appId, advances = [], logAction }) => 
       doc.setFontSize(7); doc.setTextColor(100, 100, 100);
       doc.text(label + ':', infoX, iy);
       doc.setFontSize(8); doc.setTextColor(30, 30, 30); doc.setFont('helvetica', 'bold');
-      doc.text(String(value), infoX + 14, iy);
+      doc.text(clipText(doc, value, cardW - 28 - 14 - 3), infoX + 14, iy);
       doc.setFont('helvetica', 'normal');
       iy += 5.5;
     });
     // Address (wrapped)
     doc.setFontSize(7); doc.setTextColor(100, 100, 100);
     doc.text('Address:', infoX, iy);
-    const addrLines = doc.splitTextToSize(emp.address || '-', cardW - 28 - 5);
-    doc.setFontSize(7); doc.setTextColor(30, 30, 30);
-    doc.text(addrLines.slice(0, 2), infoX + 14, iy);
+    const addrLines = doc.splitTextToSize(emp.address || '-', cardW - 28 - 14 - 3);
+    doc.setTextColor(30, 30, 30);
+    if (addrLines.length > 5) addrLines[4] = clipText(doc, `${addrLines[4]} ${addrLines[5]}`, cardW - 28 - 14 - 3);
+    doc.text(addrLines.slice(0, 5), infoX + 14, iy);
 
     // ID Proof section below the card
     const idY = cardY + cardH + 8;

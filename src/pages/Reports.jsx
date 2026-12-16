@@ -13,6 +13,7 @@ import { GST_STATE_CODES } from '../utils/constants';
 import { buildAccountingSnapshot } from '../utils/accounting';
 import { purchaseGstSplit } from '../utils/aiAccountant';
 import { can } from '../utils/permissions';
+import { drawColumn } from '../utils/pdf/layout';
 
 const isExpenseExcludedStatus = (status) => status === 'Rejected' || status === 'Disapproved';
 
@@ -1324,38 +1325,29 @@ const Reports = ({
     const doc = new jsPDF();
 
     // Header Info
-    doc.setFontSize(16);
-    doc.text(`REPORT: ${reportType.toUpperCase().replace('_', ' ')}`, 14, 20);
-    doc.setFontSize(10);
-    doc.text(`Generated: ${new Date().toLocaleDateString()}`, 14, 26);
+    const line = (text, size = 10) => ({ text, size, gap: 1.5 });
+    const header = [{ text: `REPORT: ${reportType.toUpperCase().replace('_', ' ')}`, size: 16 }, line(`Generated: ${new Date().toLocaleDateString('en-IN')}`)];
 
     // Contextual Header Info (Venue, Dates)
     if (selectedProject && ['project_ops', 'project_expenses', 'project_pnl'].includes(reportType)) {
-        doc.setFontSize(12);
-        doc.text(`Project: ${selectedProject.project_name}`, 14, 34);
-        doc.setFontSize(10);
-        doc.text(`Venue: ${selectedProject.venue} | Dates: ${selectedProject.start_date} to ${selectedProject.end_date}`, 14, 40);
-
-        if (reportType === 'project_ops' && selectedProject.setup_date) {
-            doc.text(`Setup Date: ${selectedProject.setup_date}`, 14, 46);
-        }
-    } else if(reportType === 'vendor_ledger') {
-       const vendorName = clients.find(c => c.id === filterId)?.name;
-       doc.text(`Vendor: ${vendorName}`, 14, 34);
-    } else if(reportType === 'ledger') {
-       const clientName = clients.find(c => c.id === filterId)?.name;
-       doc.text(`Client: ${clientName}`, 14, 34);
-    } else if(reportType === 'invoice_status') {
-       const label = filterId ? `Filter: ${filterId}` : 'All Projects (Completed/Closed)';
-       doc.text(label, 14, 34);
-     } else if (reportType === 'party_project_invoice_details') {
-       const partyName = clients.find(c => c.id === filterId)?.name || '—';
-       doc.text(`Party: ${partyName}`, 14, 34);
-    } else if(reportType === 'employee_ledger') {
-       const empName = employees.find(e => e.id === filterId)?.name;
-       doc.text(`Employee: ${empName}`, 14, 34);
-       if (isConsolidated) doc.text(`(Consolidated View)`, 14, 40);
+        header.push(
+            line(`Project: ${selectedProject.project_name}`, 12),
+            line(`Venue: ${selectedProject.venue} | Dates: ${selectedProject.start_date} to ${selectedProject.end_date}`),
+        );
+        if (reportType === 'project_ops' && selectedProject.setup_date) header.push(line(`Setup Date: ${selectedProject.setup_date}`));
+    } else if (reportType === 'vendor_ledger') {
+        header.push(line(`Vendor: ${clients.find(c => c.id === filterId)?.name}`));
+    } else if (reportType === 'ledger') {
+        header.push(line(`Client: ${clients.find(c => c.id === filterId)?.name}`));
+    } else if (reportType === 'invoice_status') {
+        header.push(line(filterId ? `Filter: ${filterId}` : 'All Projects (Completed/Closed)'));
+    } else if (reportType === 'party_project_invoice_details') {
+        header.push(line(`Party: ${clients.find(c => c.id === filterId)?.name || '—'}`));
+    } else if (reportType === 'employee_ledger') {
+        header.push(line(`Employee: ${employees.find(e => e.id === filterId)?.name}`));
+        if (isConsolidated) header.push(line('(Consolidated View)'));
     }
+    const headerBottom = drawColumn(doc, header, 14, 20, 182);
 
     if (reportData.length === 0) return notify("No data to export", 'info');
 
@@ -1369,7 +1361,7 @@ const Reports = ({
     autoTable(doc, {
         head: [headers],
         body: data,
-        startY: 50,
+        startY: Math.max(50, headerBottom + 2),
         // Style specific rows (like totals in P&L)
         didParseCell: function (data) {
             if (reportType === 'project_pnl') {

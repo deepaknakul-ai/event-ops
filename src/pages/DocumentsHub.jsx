@@ -5,7 +5,7 @@ import {
   Filter, X, ChevronDown, ChevronUp, Eye, Printer,
   Calendar, Building2, Hash, Tag, Download, ExternalLink
 } from 'lucide-react';
-import { formatCurrency } from '../utils/helpers';
+import { formatCurrency, formatCurrencyPDF } from '../utils/helpers';
 import { computeChallanValue, getChallanOverride } from '../utils/challan';
 import { can } from '../utils/permissions';
 import { Modal } from '../components/Shared';
@@ -244,7 +244,7 @@ const DocumentsHub = ({ projects = [], clients = [], role, currentEmpId = null, 
         d.projectName,
         d._type === 'po' ? d.vendorName : d.clientName,
         d.status,
-        d.amount != null ? formatCurrency(d.amount) : '—',
+        d.amount != null ? formatCurrencyPDF(d.amount) : '—',
       ]),
       styles: { fontSize: 7, cellPadding: 2 },
       headStyles: { fillColor: [79, 70, 229], fontSize: 8 },

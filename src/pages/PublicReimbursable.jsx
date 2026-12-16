@@ -1,12 +1,13 @@
 import React, { useState, useEffect } from 'react';
 import { useParams } from 'react-router-dom';
 import { getFunctions, httpsCallable } from 'firebase/functions';
-import { formatCurrency, publicAppId } from '../utils/helpers';
+import { formatCurrency, formatCurrencyPDF, publicAppId } from '../utils/helpers';
 import { LoadingSpinner } from '../components/Shared';
 import { FileText, Download, Image as ImageIcon, Receipt, Building2 } from 'lucide-react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import * as XLSX from '@e965/xlsx';
+import { drawColumn } from '../utils/pdf/layout';
 
 const PublicReimbursable = () => {
   const { token } = useParams();
@@ -46,38 +47,27 @@ const PublicReimbursable = () => {
 
   const exportPDF = () => {
     const pdf = new jsPDF();
-    const orgName = orgSettings?.company_name || 'RentalOps';
+    const startY = drawColumn(pdf, [
+      { text: orgSettings?.name || 'RentalOps', size: 16, style: 'bold' },
+      { text: orgSettings?.address, size: 10 },
+      orgSettings?.gstin && { text: `GSTIN: ${orgSettings.gstin}`, size: 10 },
+      { text: 'Client Reimbursable Expenses', size: 14, style: 'bold', gap: 5 },
+      { text: `Project: ${project.project_name}`, size: 10, gap: 1 },
+      client && { text: `Client: ${client.name}`, size: 10, gap: 1 },
+      { text: `Date Range: ${project.start_date || '-'} to ${project.end_date || '-'}`, size: 10, gap: 1 },
+      { text: `Generated: ${new Date().toLocaleDateString('en-IN')}`, size: 10, gap: 1 },
+    ], 14, 20, 182) + 3;
 
-    // Header
-    pdf.setFontSize(16);
-    pdf.setFont(undefined, 'bold');
-    pdf.text(orgName, 14, 20);
-    pdf.setFontSize(10);
-    pdf.setFont(undefined, 'normal');
-    if (orgSettings?.address) pdf.text(orgSettings.address, 14, 27);
-    if (orgSettings?.gstin) pdf.text(`GSTIN: ${orgSettings.gstin}`, 14, 33);
-
-    pdf.setFontSize(14);
-    pdf.setFont(undefined, 'bold');
-    pdf.text('Client Reimbursable Expenses', 14, 45);
-    pdf.setFontSize(10);
-    pdf.setFont(undefined, 'normal');
-    pdf.text(`Project: ${project.project_name}`, 14, 52);
-    if (client) pdf.text(`Client: ${client.name}`, 14, 58);
-    pdf.text(`Date Range: ${project.start_date || '-'} to ${project.end_date || '-'}`, 14, client ? 64 : 58);
-    pdf.text(`Generated: ${new Date().toLocaleDateString('en-IN')}`, 14, client ? 70 : 64);
-
-    const startY = client ? 78 : 72;
     const rows = expenses.map((e, i) => [
       i + 1,
       e.date ? new Date(e.date).toLocaleDateString('en-IN') : '-',
       e.description,
       e.category,
-      formatCurrency(e.amount),
+      formatCurrencyPDF(e.amount),
       e.remarks || '-'
     ]);
     rows.push(['', '', '', '', '', '']);
-    rows.push(['', '', '', 'TOTAL', formatCurrency(total), '']);
+    rows.push(['', '', '', 'TOTAL', formatCurrencyPDF(total), '']);
 
     autoTable(pdf, {
       startY,

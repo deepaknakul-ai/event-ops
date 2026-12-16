@@ -7,6 +7,7 @@ import {
   formatCurrencyPDF, getProjectGrandTotal, getEffectivePOCost, fmtDate,
   getLogHours, getHourlyRateForDate, isProjectInvoiced, sumLogisticsRecord,
 } from "../helpers";
+import { clipText, drawColumn, drawPairs } from "./layout";
 
 const isExcludedExpense = (s) => s === 'Rejected' || s === 'Disapproved';
 
@@ -38,7 +39,7 @@ export const generateClientManagementReportPDF = async (ctx) => {
       doc.rect(mX, 6, pageW - mX * 2, 12, 'F');
       doc.setFontSize(9); doc.setFont('helvetica', 'bold'); doc.setTextColor(255, 255, 255);
       doc.text('Client Management Report', mX + 3, 14);
-      doc.text(rootClient?.name || '', pageW - mX - 3, 14, { align: 'right' });
+      doc.text(clipText(doc, rootClient?.name, 110), pageW - mX - 3, 14, { align: 'right' });
       doc.setTextColor(0, 0, 0); doc.setFont('helvetica', 'normal');
     };
     const sectionTitle = (title, yy) => {
@@ -69,18 +70,17 @@ export const generateClientManagementReportPDF = async (ctx) => {
     // ── Title block ──
     let y = 16;
     if (org?.logo) { try { doc.addImage(org.logo, 'JPEG', mX, y - 4, 22, 22); } catch (e) { /* no logo */ } }
-    doc.setFontSize(15); doc.setFont('helvetica', 'bold'); doc.setTextColor(13, 148, 136);
-    doc.text(org?.name || 'Company', pageW - mX, y + 3, { align: 'right' });
-    doc.setTextColor(0, 0, 0);
-    doc.setFontSize(13); doc.setFont('helvetica', 'bold');
-    doc.text('CLIENT MANAGEMENT REPORT', mX + (org?.logo ? 26 : 0), y + 4);
-    y += 13;
+    const titleX = mX + (org?.logo ? 26 : 0);
+    y = Math.max(drawColumn(doc, [
+      { text: org?.name || 'Company', size: 15, style: 'bold', color: [13, 148, 136] },
+      { text: 'CLIENT MANAGEMENT REPORT', size: 13, style: 'bold', gap: 1 },
+    ], titleX, y + 3, pageW - mX - titleX), org?.logo ? 36 : 0);
     doc.setDrawColor(200); doc.line(mX, y, pageW - mX, y); y += 6;
 
     doc.setFontSize(9);
     const leftInfo = [
       ['Client', (rootClient?.name || '—') + (isBranchView ? ' (branch view)' : '')],
-      ['GSTIN', rootClient?.gstin || '—'],
+      ['GSTIN', rootClient?.gstin],
       ['Type', rootClient?.type || 'Client'],
     ];
     const rightInfo = [
@@ -88,19 +88,13 @@ export const generateClientManagementReportPDF = async (ctx) => {
       ['Total projects', String(clientProjects.length)],
       ['Generated', new Date().toLocaleDateString('en-IN')],
     ];
-    leftInfo.forEach(([k, v], i) => {
-      doc.setFont('helvetica', 'bold'); doc.text(`${k}:`, mX, y + i * 5);
-      doc.setFont('helvetica', 'normal'); doc.text(String(v), mX + 22, y + i * 5);
-    });
-    rightInfo.forEach(([k, v], i) => {
-      doc.setFont('helvetica', 'bold'); doc.text(`${k}:`, pageW / 2, y + i * 5);
-      doc.setFont('helvetica', 'normal'); doc.text(String(v), pageW / 2 + 26, y + i * 5);
-    });
-    y += 3 * 5 + 5;
+    const half = (pageW - mX * 2) / 2;
+    y = Math.max(drawPairs(doc, leftInfo, mX, y, 22, half - 4), drawPairs(doc, rightInfo, pageW / 2, y, 26, half)) + 5;
 
     // ── 1. Relationship Summary ──
     y = sectionTitle('1. Relationship Summary', y);
     autoTable(doc, {
+      margin: { top: 24 },
       startY: y,
       head: [['Metric', 'Value']],
       body: [
@@ -131,6 +125,7 @@ export const generateClientManagementReportPDF = async (ctx) => {
     const grossMargin = totRev - totCost;
     const marginPct = totRev > 0 ? (grossMargin / totRev * 100).toFixed(1) : '0.0';
     autoTable(doc, {
+      margin: { top: 24 },
       startY: y,
       head: [['Metric', 'Amount']],
       body: [
@@ -158,6 +153,7 @@ export const generateClientManagementReportPDF = async (ctx) => {
     });
     const agingTotal = buckets.b30 + buckets.b60 + buckets.b90 + buckets.b90p;
     autoTable(doc, {
+      margin: { top: 24 },
       startY: y,
       head: [['0-30 days', '31-60 days', '61-90 days', '90+ days', 'Total Outstanding']],
       body: [[formatCurrencyPDF(buckets.b30), formatCurrencyPDF(buckets.b60), formatCurrencyPDF(buckets.b90), formatCurrencyPDF(buckets.b90p), formatCurrencyPDF(agingTotal)]],
@@ -182,6 +178,7 @@ export const generateClientManagementReportPDF = async (ctx) => {
         return [p.project_name || '—', p.status || '—', `${fmtDate(p.start_date)}`, formatCurrencyPDF(rev), m, formatCurrencyPDF(out > 0.5 ? out : 0)];
       });
     autoTable(doc, {
+      margin: { top: 24 },
       startY: y,
       head: [['Project', 'Status', 'Start', 'Revenue', 'Margin', 'Outstanding']],
       body: projRows.length ? projRows : [['No projects', '', '', '', '', '']],
@@ -202,6 +199,7 @@ export const generateClientManagementReportPDF = async (ctx) => {
     }));
     const topItems = Object.entries(itemMap).sort((a, b) => b[1].value - a[1].value).slice(0, 10);
     autoTable(doc, {
+      margin: { top: 24 },
       startY: y,
       head: [['Category', 'Value']],
       body: (topCategories.length ? topCategories : [['—', 0]]).map(([cat, val]) => [cat, formatCurrencyPDF(val)]),
@@ -211,6 +209,7 @@ export const generateClientManagementReportPDF = async (ctx) => {
     });
     y = doc.lastAutoTable.finalY + 4;
     autoTable(doc, {
+      margin: { top: 24 },
       startY: y,
       head: [['Top Item', 'Total Qty', 'Value']],
       body: topItems.length ? topItems.map(([name, m]) => [name, m.qty, formatCurrencyPDF(m.value)]) : [['—', '', '']],
@@ -235,6 +234,7 @@ export const generateClientManagementReportPDF = async (ctx) => {
       .sort((a, b) => b[1].hours - a[1].hours)
       .map(([id, m]) => [empName(id), m.projects.size, m.shifts, m.hours.toFixed(1), formatCurrencyPDF(m.cost)]);
     autoTable(doc, {
+      margin: { top: 24 },
       startY: y,
       head: [['Employee', 'Projects', 'Shifts', 'Hrs Worked', 'Labour Cost (indicative)']],
       body: peopleRows.length ? peopleRows : [['No attendance recorded', '', '', '', '']],
@@ -248,6 +248,7 @@ export const generateClientManagementReportPDF = async (ctx) => {
     if (isVendor && (totalJobValue > 0 || vendorPaid > 0)) {
       y = sectionTitle('7. Vendor Engagement', y);
       autoTable(doc, {
+      margin: { top: 24 },
         startY: y,
         head: [['Metric', 'Amount']],
         body: [
@@ -273,7 +274,9 @@ export const generateClientManagementReportPDF = async (ctx) => {
     }
 
     const safe = (rootClient?.name || 'client').replace(/\s+/g, '_').replace(/[^a-zA-Z0-9_-]/g, '');
-    doc.save(`Client_Report_${safe}.pdf`);
+    const fileName = `Client_Report_${safe}.pdf`;
+    if (!ctx.deliver) doc.save(fileName);
+    return { doc, filename: fileName };
   } catch (err) {
     console.error('Client Management Report PDF Error:', err);
     if (addToast) addToast('Failed to generate Client Management Report', 'error');
