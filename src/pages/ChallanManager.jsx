@@ -1,12 +1,17 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { notify } from '../utils/toast';
 import { Search, Printer, Edit, Trash2, Truck } from 'lucide-react';
-import { updateDoc, doc, arrayRemove, arrayUnion, addDoc, collection, getDoc, runTransaction } from 'firebase/firestore';
-import { formatCurrency, formatCurrencyPDF } from '../utils/helpers';
+import { doc, addDoc, collection, getDoc, runTransaction } from 'firebase/firestore';
+import { formatCurrency, getProjectNetTotal, isProjectInvoiced } from '../utils/helpers';
+import {
+  buildChallanItems, challanValueError, challanValueUpdate, computeChallanValue, getChallanLimits, getChallanOverride,
+  getConsignee, isReturnable, packageCostUpdate
+} from '../utils/challan';
+import { printChallanPDF as printChallanPDFImpl } from '../utils/pdf/projectPdf';
+import { confirmDialog } from '../utils/dialog';
 import { Modal, ConfirmDeleteModal } from '../components/Shared';
 import { can } from '../utils/permissions';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import ChallanValuePanel from '../components/ChallanValuePanel';
 
 const ChallanManager = ({ projects, clients, inventory, db, appId, logAction, user, role, currentEmpId = null }) => {
   // Challan pricing (Rate/Amount on the doc + PDF) is view_amounts-gated
@@ -28,6 +33,9 @@ const ChallanManager = ({ projects, clients, inventory, db, appId, logAction, us
   const [challanForm, setChallanForm] = useState({});
   const [challanSelection, setChallanSelection] = useState({});
   const [challanSerials, setChallanSerials] = useState({});
+  const [challanReturnable, setChallanReturnable] = useState({}); // allocation id → returnable / on rent
+  const [challanValueForm, setChallanValueForm] = useState({ override: '', reason: '', asPackage: false });
+  const [orgGstin, setOrgGstin] = useState('');
   const [deleteConfirm, setDeleteConfirm] = useState({ isOpen: false, title: '', message: '', onConfirm: () => {} });
 
   const allChallans = useMemo(() => {
@@ -77,14 +85,17 @@ const ChallanManager = ({ projects, clients, inventory, db, appId, logAction, us
     return null;
   };
 
-  const getChallanedQty = (project, allocationId, type, excludeChallanId = null) => {
-    return (project.challans || [])
-        .filter(c => c.type === type && c.id !== excludeChallanId)
-        .reduce((acc, c) => {
-            const item = c.items.find(i => i.id === allocationId);
-            return acc + (item ? (parseInt(item.qty) || 0) : 0);
-        }, 0);
-  };
+  // The challan being edited: its items, and their value and GST.
+  const draftChallanItems = () => buildChallanItems({
+    projectItems: targetProject?.items || [], selection: challanSelection, serials: challanSerials,
+    returnable: editingChallan?.type === 'delivery' ? challanReturnable : {}, existingItems: editingChallan?.items || [],
+  });
+  const draftChallanValue = () => computeChallanValue({
+    items: draftChallanItems(), projectItems: targetProject?.items || [], override: challanValueForm.override, orgGstin,
+    clientGstin: getConsignee(targetProject, clients.find(c => c.id === targetProject?.client_id)).gstin,
+  });
+  const canSetPackageCost = editingChallan?.type === 'delivery' && canViewAmounts && can(role, 'projects', 'edit');
+  const packageCostBlocked = isProjectInvoiced(targetProject?.invoice_status) ? 'This project already has a tax invoice, so its price cannot be changed from a challan.' : '';
 
   const handleDelete = async (challan) => {
     if (!can(role, 'challans', 'delete')) return notify('Access denied: only Admin can delete challans.', 'error');
@@ -154,46 +165,52 @@ const ChallanManager = ({ projects, clients, inventory, db, appId, logAction, us
     });
 
     const initialSelection = {};
+    const initialSerials = {};
+    const initialReturnable = {};
     const project = projects.find(p => p.id === challan.projectId);
     if (project) {
         (project.items || []).forEach(item => {
             const existing = challan.items.find(i => i.id === item.id);
             initialSelection[item.id] = existing ? existing.qty : 0;
+            initialSerials[item.id] = existing?.serial_numbers || [];
+            initialReturnable[item.id] = isReturnable(existing || item, inventory.find(inv => inv.id === item.item_id));
         });
     }
     setChallanSelection(initialSelection);
+    setChallanSerials(initialSerials);
+    setChallanReturnable(initialReturnable);
+    const savedValue = getChallanOverride(project, challan);
+    setChallanValueForm({ override: savedValue.override ?? '', reason: savedValue.reason, asPackage: false });
+    getOrgSettings().then(org => setOrgGstin(org?.gstin || ''));
     setIsEditOpen(true);
   };
 
   const handleSaveChallan = async () => {
     if (!can(role, 'challans', 'edit')) return notify('Access denied: insufficient permissions.', 'error');
     if (!targetProject) return;
-    const itemsToShip = [];
 
     for (const item of (targetProject.items || [])) {
         const qty = parseInt(challanSelection[item.id] || 0);
         if (qty > 0) {
-            const excludeId = editingChallan.id;
-            const alreadyChallaned = getChallanedQty(targetProject, item.id, editingChallan.type, excludeId);
-
-            let maxQty = 0;
-            if (editingChallan.type === 'delivery') {
-                maxQty = item.qty - alreadyChallaned;
-            } else {
-                const delivered = getChallanedQty(targetProject, item.id, 'delivery');
-                const returned = getChallanedQty(targetProject, item.id, 'return', excludeId);
-                maxQty = delivered - returned;
-            }
+            const { maxQty } = getChallanLimits(targetProject, item, editingChallan.type, editingChallan.id);
 
             if (qty > maxQty) {
                 notify(`Error: Item "${item.item_name}" exceeds available quantity. Max: ${maxQty}, Requested: ${qty}`, 'error');
                 return;
             }
-            itemsToShip.push({ ...item, qty, serial_numbers: challanSerials[item.id] || [] });
         }
     }
+    const itemsToShip = draftChallanItems();
 
     if (itemsToShip.length === 0) return notify("Please select at least one item.", 'error');
+
+    const value = draftChallanValue();
+    const setsPackageCost = canSetPackageCost && !packageCostBlocked && challanValueForm.asPackage && value.overridden;
+    if (canViewAmounts) {
+        const valueError = challanValueError(value, challanValueForm.reason);
+        if (valueError) return notify(valueError, 'error');
+    }
+    if (setsPackageCost && !(await confirmDialog(`Change the project price from ${formatCurrency(getProjectNetTotal(targetProject))} to ${formatCurrency(value.totals.taxable)} (before GST)? This affects the whole project's revenue and tax invoice, not only this challan.`))) return;
 
     try {
         const projectRef = doc(db, 'artifacts', appId, 'public', 'data', 'projects', targetProject.id);
@@ -213,11 +230,22 @@ const ChallanManager = ({ projects, clients, inventory, db, appId, logAction, us
                 updated_at: new Date().toISOString(),
             };
             const next = existing.map(c => c.id === editingChallan.id ? record : c);
-            transaction.update(projectRef, { challans: next });
+            const updates = { challans: next };
+            // Someone who cannot see prices must not change or clear the entered total.
+            if (canViewAmounts) {
+                Object.assign(updates, challanValueUpdate(record.id, value, challanValueForm.reason, {
+                    uid: user.uid, now: record.updated_at, hadOverride: getChallanOverride(targetProject, editingChallan).override !== null,
+                }));
+            }
+            if (setsPackageCost) Object.assign(updates, packageCostUpdate(value));
+            transaction.update(projectRef, updates);
             return record;
         });
 
-        logAction('projects', 'update_challan', targetProject.id, { challan_no: updatedChallan.challan_no }, targetProject.project_name);
+        logAction('projects', 'update_challan', targetProject.id, {
+            challan_no: updatedChallan.challan_no,
+            ...(canViewAmounts && value.overridden ? { challan_total: value.totals.taxable, items_value: value.itemsTaxable, reason: challanValueForm.reason.trim(), set_package_cost: setsPackageCost } : {}),
+        }, targetProject.project_name);
 
         // H-3: edit-event inventory_movements row (final qty replaces prior).
         try {
@@ -257,158 +285,10 @@ const ChallanManager = ({ projects, clients, inventory, db, appId, logAction, us
     }
   };
 
-  const printChallanPDF = async (challanData) => {
-    try {
-        const pdfDoc = new jsPDF();
-        const pageWidth = pdfDoc.internal.pageSize.width;
-        const orgSettings = await getOrgSettings();
-        const isReturn = challanData.type === 'return';
-        const displayChallanNo = isReturn ? `RET/${challanData.challan_no}` : challanData.challan_no;
-        const todayStr = new Date(challanData.date).toLocaleDateString('en-IN');
-
-        let y = 15;
-        if (orgSettings?.logo) {
-            try {
-                pdfDoc.addImage(orgSettings.logo, 'JPEG', 14, 10, 25, 25);
-            } catch (e) { console.warn("Logo add failed", e); }
-        }
-
-        pdfDoc.setFontSize(16);
-        pdfDoc.setFont("helvetica", "bold");
-        pdfDoc.text(orgSettings?.name || "RENTAL OPS", 45, 18);
-
-        pdfDoc.setFontSize(9);
-        pdfDoc.setFont("helvetica", "normal");
-        const addrLines = pdfDoc.splitTextToSize(orgSettings?.address || "", 100);
-        pdfDoc.text(addrLines, 45, 24);
-
-        let headerY = 24 + (addrLines.length * 4);
-        if (orgSettings?.gstin) pdfDoc.text(`GSTIN: ${orgSettings.gstin}`, 45, headerY);
-        if (orgSettings?.pan) pdfDoc.text(`PAN: ${orgSettings.pan}`, 100, headerY);
-
-        y = Math.max(y + 25, headerY + 10);
-
-        pdfDoc.setFontSize(14);
-        pdfDoc.setFont("helvetica", "bold");
-        pdfDoc.text(isReturn ? "RETURN CHALLAN" : "DELIVERY CHALLAN", pageWidth - 14, 20, { align: 'right' });
-        pdfDoc.setFontSize(8);
-        pdfDoc.setFont("helvetica", "normal");
-        pdfDoc.text(isReturn ? "(Material Returning from Project)" : "(Authority to carry inventory for Project Execution)", pageWidth - 14, 25, { align: 'right' });
-
-        pdfDoc.setFontSize(10);
-        pdfDoc.text(`Challan No: ${displayChallanNo}`, pageWidth - 14, 32, { align: 'right' });
-        pdfDoc.text(`Date: ${todayStr}`, pageWidth - 14, 37, { align: 'right' });
-
-        pdfDoc.setLineWidth(0.5); pdfDoc.line(14, y, pageWidth - 14, y);
-        y += 5;
-
-        let client = null;
-        let project = null;
-
-        if (challanData.clientId) {
-             client = clients.find(c => c.id === challanData.clientId);
-             const p = projects.find(p => p.id === challanData.projectId);
-             if (p) project = p;
-             else project = { project_name: challanData.projectName, venue: 'Unknown' };
-        } else if (targetProject) {
-             client = clients.find(c => c.id === targetProject.client_id);
-             project = targetProject;
-        }
-
-        pdfDoc.setFontSize(10);
-        pdfDoc.setFont("helvetica", "bold");
-        pdfDoc.text(isReturn ? "Received From (Client):" : "Consignee (Client):", 14, y);
-        pdfDoc.setFont("helvetica", "normal");
-        pdfDoc.text(client?.name || '-', 14, y + 5);
-        const clientAddr = pdfDoc.splitTextToSize(client?.address || "Address not available", 80);
-        pdfDoc.text(clientAddr, 14, y + 10);
-        if (client?.gstin) pdfDoc.text(`GSTIN: ${client.gstin}`, 14, y + 10 + (clientAddr.length * 4) + 2);
-
-        pdfDoc.text(`Project: ${project?.project_name || '-'}`, 110, y);
-        pdfDoc.text(`Venue: ${project?.venue || '-'}`, 110, y + 5);
-        pdfDoc.text(isReturn ? `Return To: ${orgSettings?.address ? 'Warehouse / Office' : 'Warehouse'}` : `Dispatch To: ${challanData.transport?.dispatch_address || project?.venue || '-'}`, 110, y + 10);
-
-        y = Math.max(y + 25, y + 10 + (clientAddr.length * 4) + 10);
-
-        const transport = challanData.transport || {};
-        pdfDoc.rect(14, y, pageWidth - 28, 18);
-        pdfDoc.setFontSize(9);
-        pdfDoc.text(`Transport Mode: ${transport.mode || '-'}`, 16, y + 6);
-        pdfDoc.text(`Vehicle No: ${transport.vehicle_no || '-'}`, 80, y + 6);
-        pdfDoc.text(`E-Way Bill: ${transport.eway_bill || '-'}`, 150, y + 6);
-        pdfDoc.text(`Driver: ${transport.driver_name || '-'} (${transport.driver_mobile || '-'})`, 16, y + 12);
-
-        y += 25;
-        const items = (challanData.items || []).map((i, idx) => {
-            const invItem = inventory.find(inv => inv.id === i.item_id);
-            let snText = invItem?.serial_number || '-';
-            if (i.serial_numbers && i.serial_numbers.length > 0) {
-                snText = i.serial_numbers.join(', ');
-            }
-            const base = [
-                idx + 1,
-                `${i.item_name}\nSN: ${snText}`,
-                invItem?.hsn_code || '-',
-                i.qty,
-                `${i.days} Days`,
-            ];
-            // Pricing columns only for roles allowed to see challan amounts.
-            return canViewAmounts ? [...base, formatCurrencyPDF(i.rate), formatCurrencyPDF(i.total)] : base;
-        });
-
-        autoTable(pdfDoc, {
-            startY: y,
-            head: [canViewAmounts
-                ? ['#', 'Description of Goods', 'HSN/SAC', 'Qty', 'Duration', 'Rate', 'Amount']
-                : ['#', 'Description of Goods', 'HSN/SAC', 'Qty', 'Duration']],
-            body: items,
-            theme: 'grid',
-            margin: { left: 14, right: 14 },
-            styles: { fontSize: 8, cellPadding: 2, overflow: 'linebreak' },
-            headStyles: { fillColor: [50, 50, 50], textColor: 255 },
-            columnStyles: {
-                0: { cellWidth: 8 },
-                1: { cellWidth: 58 },
-                2: { cellWidth: 14 },
-                3: { cellWidth: 10, halign: 'center' },
-                4: { cellWidth: 14, halign: 'center' },
-                5: { cellWidth: 18, halign: 'right' },
-                6: { cellWidth: 54, halign: 'right', cellPadding: { top: 2, bottom: 2, left: 2, right: 10 } }
-            }
-        });
-
-        let finalY = ((pdfDoc.lastAutoTable && pdfDoc.lastAutoTable.finalY) || y + 50) + 10;
-
-        if (orgSettings?.challan_terms) {
-            pdfDoc.setFontSize(9);
-            pdfDoc.setFont("helvetica", "bold");
-            pdfDoc.text("Terms & Conditions:", 14, finalY);
-            pdfDoc.setFont("helvetica", "normal");
-            pdfDoc.setFontSize(8);
-            const terms = pdfDoc.splitTextToSize(orgSettings.challan_terms, pageWidth - 28);
-            pdfDoc.text(terms, 14, finalY + 5);
-            finalY += 10 + (terms.length * 3.5);
-        }
-
-        pdfDoc.setFontSize(8);
-        pdfDoc.text("Declaration:", 14, finalY);
-        pdfDoc.text(isReturn ? "1. Material returning from project site to warehouse." : "1. The goods are being transported for project execution purpose only and not for sale.", 14, finalY + 5);
-        pdfDoc.text(isReturn ? "2. Not for sale." : "2. The goods will be returned to the consignor after completion of the project.", 14, finalY + 9);
-
-        pdfDoc.setLineWidth(0.5);
-        pdfDoc.line(14, finalY + 25, 80, finalY + 25);
-        pdfDoc.text("Authorized Signatory", 14, finalY + 30);
-        pdfDoc.text(`For ${orgSettings?.name || 'Company'}`, 14, finalY + 34);
-
-        pdfDoc.line(pageWidth - 90, finalY + 25, pageWidth - 14, finalY + 25);
-        pdfDoc.text(isReturn ? "Sender's Signature (Client)" : "Receiver's Signature & Stamp", pageWidth - 90, finalY + 30);
-
-        pdfDoc.save(`${isReturn ? 'Return' : 'Delivery'}_Challan_${displayChallanNo.replace('/','-')}.pdf`);
-    } catch (error) {
-        console.error("Challan PDF Error:", error);
-        notify("Failed to generate Challan PDF. See console for details.", 'error');
-    }
-  };
+  const printChallanPDF = (challanData) => printChallanPDFImpl(challanData, {
+    getOrgSettings, clients, inventory, canViewAmounts,
+    selectedProject: projects.find(p => p.id === challanData.projectId) || { project_name: challanData.projectName, client_id: challanData.clientId },
+  });
 
   return (
     <div className="space-y-6">
@@ -488,20 +368,13 @@ const ChallanManager = ({ projects, clients, inventory, db, appId, logAction, us
                 <h4 className="text-sm font-bold text-slate-700 mb-2">Select Items to Include</h4>
                 <div className="border rounded overflow-x-auto">
                     <table className="w-full text-xs text-left text-slate-600">
-                        <thead className="bg-slate-50 text-slate-500"><tr><th className="p-2 w-8"></th><th className="p-2">Item</th><th className="p-2 text-center">Total</th><th className="p-2 text-center">{editingChallan?.type === 'delivery' ? 'Sent' : 'Returned'}</th><th className="p-2 text-center">Avail</th><th className="p-2 w-20">Current</th></tr></thead>
+                        <thead className="bg-slate-50 text-slate-500"><tr><th className="p-2 w-8"></th><th className="p-2">Item</th><th className="p-2 text-center">Total</th><th className="p-2 text-center">{editingChallan?.type === 'delivery' ? 'Sent' : 'Returned'}</th><th className="p-2 text-center">Avail</th><th className="p-2 w-20">Current</th>{editingChallan?.type === 'delivery' && <th className="p-2">Return</th>}</tr></thead>
                         <tbody className="divide-y divide-slate-100">
                             {(targetProject?.items || []).map(item => {
                                 const excludeId = editingChallan ? editingChallan.id : null;
                                 const invItem = inventory.find(inv => inv.id === item.item_id);
                                 const availableSerials = invItem?.serial_numbers || [];
-                                const alreadyChallaned = getChallanedQty(targetProject, item.id, editingChallan?.type, excludeId);
-                                let maxQty = 0;
-                                if (editingChallan?.type === 'delivery') maxQty = item.qty - alreadyChallaned;
-                                else {
-                                    const delivered = getChallanedQty(targetProject, item.id, 'delivery');
-                                    const returned = getChallanedQty(targetProject, item.id, 'return', excludeId);
-                                    maxQty = delivered - returned;
-                                }
+                                const { done: alreadyChallaned, maxQty } = getChallanLimits(targetProject, item, editingChallan?.type, excludeId);
                                 return (
                                     <React.Fragment key={item.id}>
                                     <tr className={challanSelection[item.id] > 0 ? 'bg-indigo-50' : ''}>
@@ -511,10 +384,18 @@ const ChallanManager = ({ projects, clients, inventory, db, appId, logAction, us
                                         <td className="p-2 text-center">{alreadyChallaned}</td>
                                         <td className="p-2 text-center font-bold">{maxQty}</td>
                                         <td className="p-2"><input type="number" min="0" max={maxQty} className="w-full border rounded p-1" value={challanSelection[item.id] || 0} onChange={e => setChallanSelection({...challanSelection, [item.id]: parseInt(e.target.value) || 0})} /></td>
+                                        {editingChallan?.type === 'delivery' && (
+                                            <td className="p-2">
+                                                <select aria-label={`Is ${item.item_name} returnable?`} className="border rounded p-1 text-slate-800" value={challanReturnable[item.id] ? 'yes' : 'no'} onChange={e => setChallanReturnable({...challanReturnable, [item.id]: e.target.value === 'yes'})}>
+                                                    <option value="yes">Returnable (on rent)</option>
+                                                    <option value="no">Not returnable</option>
+                                                </select>
+                                            </td>
+                                        )}
                                     </tr>
                                     {availableSerials.length > 0 && challanSelection[item.id] > 0 && (
                                         <tr className="bg-indigo-50/50">
-                                            <td colSpan={6} className="p-2 pl-10">
+                                            <td colSpan={7} className="p-2 pl-10">
                                                 <div className="text-[10px] font-bold text-slate-500 mb-1">Select Serial Numbers to Print:</div>
                                                 <div className="flex flex-wrap gap-2">
                                                     {availableSerials.map(sn => (
@@ -543,6 +424,10 @@ const ChallanManager = ({ projects, clients, inventory, db, appId, logAction, us
                     </table>
                 </div>
               </div>
+
+              {canViewAmounts && isEditOpen && targetProject && (
+                <ChallanValuePanel value={draftChallanValue()} form={challanValueForm} onChange={setChallanValueForm} showPackageCost={canSetPackageCost} packageCostBlocked={packageCostBlocked} />
+              )}
 
               <div className="flex gap-2">
                 <button onClick={handleSaveChallan} className="w-full rounded bg-indigo-600 py-2 text-white font-bold hover:bg-indigo-700">Update Challan</button>

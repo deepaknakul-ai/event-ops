@@ -23,11 +23,16 @@ import { generateQuotationPDF as generateQuotationPDFImpl, generateQuotationExce
 import {
   calculateLEDSignalPorts, calculateWallSpecs, formatCurrency, formatCurrencyPDF,
   getDaysDifference, getFinancialYear, getFYFromDate, getProjectGrandTotal, isDateOverlap, projectOccupancyWindow, LEDTileModel, getEffectivePOCost, fmtDate, getProjectGSTBreakdown, round2,
-  getLogisticsLines, sumLogisticsRecord, getDistance, generateSecureToken, isProjectInvoiced, publicLink
+  getLogisticsLines, sumLogisticsRecord, getDistance, generateSecureToken, isProjectInvoiced, publicLink, getProjectNetTotal
 } from '../utils/helpers';
+import {
+  buildChallanItems, challanValueError, challanValueUpdate, computeChallanValue, getChallanLimits, getChallanOverride,
+  getConsignee, isReturnable, packageCostUpdate
+} from '../utils/challan';
 import { Modal, ConfirmDeleteModal, SendMenu } from '../components/Shared';
 import ProjectRemarks from '../components/ProjectRemarks';
 import LocationPicker from '../components/LocationPicker';
+import ChallanValuePanel from '../components/ChallanValuePanel';
 import { can } from '../utils/permissions';
 import { useEmployeeLocations, isLocationLive } from '../utils/useEmployeeLocations';
 
@@ -124,6 +129,8 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
   const [challanForm, setChallanForm] = useState({ mode: 'Road', vehicle_no: '', driver_name: '', driver_mobile: '', eway_bill: '', dispatch_address: '', date: '' });
   const [challanSelection, setChallanSelection] = useState({});
   const [challanSerials, setChallanSerials] = useState({});
+  const [challanReturnable, setChallanReturnable] = useState({}); // allocation id → returnable / on rent
+  const [challanValueForm, setChallanValueForm] = useState({ override: '', reason: '', asPackage: false });
   const [isChallanHistoryOpen, setIsChallanHistoryOpen] = useState(false);
   const [editingChallan, setEditingChallan] = useState(null);
 
@@ -1057,15 +1064,6 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
     return null;
   };
 
-  const getChallanedQty = (allocationId, type, excludeChallanId = null) => {
-    return (selectedProject.challans || [])
-        .filter(c => c.type === type && c.id !== excludeChallanId)
-        .reduce((acc, c) => {
-            const item = c.items.find(i => i.id === allocationId);
-            return acc + (item ? (parseInt(item.qty) || 0) : 0);
-        }, 0);
-  };
-
   // M-4: collect serials referenced on prior challans of a given type. Used to
   // validate that a return challan only ships serials that were actually
   // delivered and not already returned.
@@ -1088,6 +1086,13 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
     
     const initialSelection = {};
     const initialSerials = {};
+    const initialReturnable = {};
+    (selectedProject.items || []).forEach(item => {
+        const saved = challanToEdit?.items?.find(i => i.id === item.id);
+        initialReturnable[item.id] = isReturnable(saved || item, inventory.find(inv => inv.id === item.item_id));
+    });
+    const savedValue = getChallanOverride(selectedProject, challanToEdit);
+    setChallanValueForm({ override: savedValue.override ?? '', reason: savedValue.reason, asPackage: false });
     if (challanToEdit) {
         setChallanForm({
             ...(challanToEdit.transport || {}),
@@ -1111,6 +1116,7 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
     
     setChallanSelection(initialSelection);
     setChallanSerials(initialSerials);
+    setChallanReturnable(initialReturnable);
     setIsChallanModalOpen(true);
     setIsChallanHistoryOpen(false);
   };
@@ -1284,26 +1290,32 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
     }
   };
 
-  const printChallanPDF = (challanData) => printChallanPDFImpl(challanData, { getOrgSettings, clients, selectedProject, challanForm, inventory });
+  // Challan prices follow challans → view_amounts; a manager also needs to own the project.
+  const canViewChallanAmounts = can(role, 'challans', 'view_amounts') && (role !== 'manager' || canViewProjectFinancials);
+  // Pass `override` for a challan whose entered total is not on the loaded project yet.
+  const printChallanPDF = (challanData, override) => printChallanPDFImpl(challanData, { getOrgSettings, clients, selectedProject, inventory, canViewAmounts: canViewChallanAmounts, ...(override !== undefined ? { override } : {}) });
+
+  const canSetChallanPackageCost = challanType === 'delivery' && canEditProjects && canViewProjectFinancials;
+  const challanPackageCostBlocked = isProjectInvoiced(selectedProject?.invoice_status) ? 'This project already has a tax invoice, so its price cannot be changed from a challan.' : '';
+
+  // The challan being written in the form: its items, and their value and GST.
+  const draftChallanItems = () => buildChallanItems({
+    projectItems: selectedProject.items || [], selection: challanSelection, serials: challanSerials,
+    returnable: challanType === 'delivery' ? challanReturnable : {}, existingItems: editingChallan?.items || [],
+  });
+  const draftChallanValue = () => computeChallanValue({
+    items: draftChallanItems(), projectItems: selectedProject.items || [], override: challanValueForm.override, orgGstin,
+    clientGstin: getConsignee(selectedProject, clients.find(c => c.id === selectedProject.client_id)).gstin,
+  });
   const handleSaveChallan = async () => {
-    const itemsToShip = [];
-    
-    // Validate and build items list
+    const cleanSerials = {};
+
+    // Validate quantities and serials
     for (const item of (selectedProject.items || [])) {
         const qty = parseInt(challanSelection[item.id] || 0);
         if (qty > 0) {
             const excludeId = editingChallan ? editingChallan.id : null;
-            const alreadyChallaned = getChallanedQty(item.id, challanType, excludeId);
-            
-            let maxQty = 0;
-            if (challanType === 'delivery') {
-                maxQty = item.qty - alreadyChallaned;
-            } else {
-                // Return: Max is what was delivered - what was already returned
-                const delivered = getChallanedQty(item.id, 'delivery');
-                const returned = getChallanedQty(item.id, 'return', excludeId);
-                maxQty = delivered - returned;
-            }
+            const { maxQty } = getChallanLimits(selectedProject, item, challanType, excludeId);
 
             if (qty > maxQty) {
                 addToast(`Error: Item "${item.item_name}" exceeds available quantity. Max: ${maxQty}, Requested: ${qty}`, 'error');
@@ -1342,12 +1354,21 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
                 }
             }
 
-            itemsToShip.push({ ...item, qty, serial_numbers: pickedSerials });
+            cleanSerials[item.id] = pickedSerials;
         }
     }
+    const itemsToShip = draftChallanItems().map(i => ({ ...i, serial_numbers: cleanSerials[i.id] || [] }));
 
     if (itemsToShip.length === 0) return addToast("Please select at least one item.", 'error');
     if (!can(role, 'challans', 'create')) return addToast('Access denied: insufficient permissions.', 'error');
+
+    const value = draftChallanValue();
+    const setsPackageCost = canSetChallanPackageCost && !challanPackageCostBlocked && challanValueForm.asPackage && value.overridden;
+    if (canViewChallanAmounts) {
+        const valueError = challanValueError(value, challanValueForm.reason);
+        if (valueError) return addToast(valueError, 'error');
+    }
+    if (setsPackageCost && !(await confirmDialog(`Change the project price from ${formatCurrency(getProjectNetTotal(selectedProject))} to ${formatCurrency(value.totals.taxable)} (before GST)? This affects the whole project's revenue and tax invoice, not only this challan.`))) return;
 
     try {
         // H-13: counter key derived from the challan's document date,
@@ -1405,11 +1426,21 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
                 updates.challan_no = record.challan_no;
                 updates.challan_date = record.date;
             }
+            // Someone who cannot see prices must not change or clear the entered total.
+            if (canViewChallanAmounts) {
+                Object.assign(updates, challanValueUpdate(record.id, value, challanValueForm.reason, {
+                    uid: user.uid, now: record.updated_at, hadOverride: getChallanOverride(selectedProject, editingChallan).override !== null,
+                }));
+            }
+            if (setsPackageCost) Object.assign(updates, packageCostUpdate(value));
             transaction.update(projectRef, updates);
             return record;
         });
 
-        logAction('projects', editingChallan ? 'update_challan' : 'create_challan', selectedProject.id, { challan_no: challanData.challan_no }, selectedProject.project_name);
+        logAction('projects', editingChallan ? 'update_challan' : 'create_challan', selectedProject.id, {
+            challan_no: challanData.challan_no,
+            ...(canViewChallanAmounts && value.overridden ? { challan_total: value.totals.taxable, items_value: value.itemsTaxable, reason: challanValueForm.reason.trim(), set_package_cost: setsPackageCost } : {}),
+        }, selectedProject.project_name);
 
         // H-3: Mirror the movement to /inventory_movements/ for fast inventory
         // history queries. Best-effort writes performed AFTER the transaction
@@ -1444,7 +1475,7 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
         }
 
         if (await confirmDialog("Challan Saved. Print now?")) {
-            printChallanPDF(challanData);
+            printChallanPDF(challanData, canViewChallanAmounts ? challanValueForm.override : undefined);
         }
         setIsChallanModalOpen(false);
     } catch (e) {
@@ -1599,7 +1630,7 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
   const generateTaxInvoicePDF = () => generateTaxInvoicePDFImpl({ canManageProjectInvoices: canViewProjectFinancials && canManageProjectInvoices, addToast, getOrgSettings, clients, selectedProject, logAction });
   const generateProformaInvoicePDF = (piData) => generateProformaInvoicePDFImpl(piData, { canManageProjectInvoices: canViewProjectFinancials && canManageProjectInvoices, addToast, getOrgSettings, clients, selectedProject });
 
-  const downloadEWayBillJSON = () => downloadEWayBillJSONImpl({ getOrgSettings, clients, selectedProject, challanSelection, inventory, challanForm });
+  const downloadEWayBillJSON = () => downloadEWayBillJSONImpl({ getOrgSettings, clients, selectedProject, items: draftChallanItems(), override: challanValueForm.override, inventory, challanForm });
 
   // --- NEW INVOICE HANDLER ---
   const updateInvoiceDetails = async (field, value) => {
@@ -3120,18 +3151,11 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
                 <h4 className="text-sm font-bold text-slate-700 mb-2">Select Items to Include</h4>
                 <div className="border rounded overflow-x-auto">
                     <table className="w-full text-xs text-left text-slate-600">
-                        <thead className="bg-slate-50 text-slate-500"><tr><th className="p-2 w-8"></th><th className="p-2">Item</th><th className="p-2 text-center">Total</th><th className="p-2 text-center">{challanType === 'delivery' ? 'Sent' : 'Returned'}</th><th className="p-2 text-center">Avail</th><th className="p-2 w-20">Current</th></tr></thead>
+                        <thead className="bg-slate-50 text-slate-500"><tr><th className="p-2 w-8"></th><th className="p-2">Item</th><th className="p-2 text-center">Total</th><th className="p-2 text-center">{challanType === 'delivery' ? 'Sent' : 'Returned'}</th><th className="p-2 text-center">Avail</th><th className="p-2 w-20">Current</th>{challanType === 'delivery' && <th className="p-2">Return</th>}</tr></thead>
                         <tbody className="divide-y divide-slate-100">
                             {(selectedProject.items || []).map(item => {
                                 const excludeId = editingChallan ? editingChallan.id : null;
-                                const alreadyChallaned = getChallanedQty(item.id, challanType, excludeId);
-                                let maxQty = 0;
-                                if (challanType === 'delivery') maxQty = item.qty - alreadyChallaned;
-                                else {
-                                    const delivered = getChallanedQty(item.id, 'delivery');
-                                    const returned = getChallanedQty(item.id, 'return', excludeId);
-                                    maxQty = delivered - returned;
-                                }
+                                const { done: alreadyChallaned, maxQty } = getChallanLimits(selectedProject, item, challanType, excludeId);
                                 return (
                                     <tr key={item.id} className={challanSelection[item.id] > 0 ? 'bg-indigo-50' : ''}>
                                         <td className="p-2"><input type="checkbox" checked={challanSelection[item.id] > 0} onChange={e => setChallanSelection({...challanSelection, [item.id]: e.target.checked ? maxQty : 0})} disabled={maxQty <= 0 && !challanSelection[item.id]} /></td>
@@ -3140,6 +3164,14 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
                                         <td className="p-2 text-center">{alreadyChallaned}</td>
                                         <td className="p-2 text-center font-bold">{maxQty}</td>
                                         <td className="p-2"><input type="number" min="0" max={maxQty} className="w-full border rounded p-1" value={challanSelection[item.id] || 0} onChange={e => setChallanSelection({...challanSelection, [item.id]: parseInt(e.target.value) || 0})} /></td>
+                                        {challanType === 'delivery' && (
+                                            <td className="p-2">
+                                                <select aria-label={`Is ${item.item_name} returnable?`} className="border rounded p-1 text-slate-800" value={challanReturnable[item.id] ? 'yes' : 'no'} onChange={e => setChallanReturnable({...challanReturnable, [item.id]: e.target.value === 'yes'})}>
+                                                    <option value="yes">Returnable (on rent)</option>
+                                                    <option value="no">Not returnable</option>
+                                                </select>
+                                            </td>
+                                        )}
                                     </tr>
                                 );
                             })}
@@ -3147,6 +3179,10 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
                     </table>
                 </div>
               </div>
+
+              {canViewChallanAmounts && isChallanModalOpen && (
+                <ChallanValuePanel value={draftChallanValue()} form={challanValueForm} onChange={setChallanValueForm} showPackageCost={canSetChallanPackageCost} packageCostBlocked={challanPackageCostBlocked} />
+              )}
 
               <div className="flex gap-2">
                 <button onClick={downloadEWayBillJSON} className="flex-1 rounded border border-indigo-600 text-indigo-600 py-2 font-bold hover:bg-indigo-50">Export E-Way JSON</button>
@@ -3157,9 +3193,9 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
                         type: challanType,
                         date: challanForm.date,
                         transport: challanForm,
-                        items: (selectedProject.items || []).filter(item => (challanSelection[item.id] || 0) > 0).map(item => ({...item, qty: parseInt(challanSelection[item.id])}))
+                        items: draftChallanItems()
                     };
-                    printChallanPDF(tempChallan);
+                    printChallanPDF(tempChallan, canViewChallanAmounts ? challanValueForm.override : undefined);
                 }} className="flex-1 rounded border border-slate-200 text-slate-700 py-2 font-bold hover:bg-slate-50">Preview / Print</button>
                 <button onClick={handleSaveChallan} className="flex-1 rounded bg-indigo-600 py-2 text-white font-bold hover:bg-indigo-700">{editingChallan ? 'Update Challan' : 'Generate Challan'}</button>
               </div>

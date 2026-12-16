@@ -2592,13 +2592,13 @@ exports.scrubEmployeeEmbeddedPay = onCall(
 // base + owner-scoped loader merge. The sibling carries client_owner_id/created_by so
 // its rule can owner-scope managers to their own projects.
 const PROJECT_FINANCIAL_FIELDS = ['package_cost', 'package_cost_gst', 'logistics_costs',
-  'vendor_allocations', 'purchase_orders', 'reimbursable_expenses', 'proforma_invoices',
+  'vendor_allocations', 'purchase_orders', 'reimbursable_expenses', 'proforma_invoices', 'challan_values',
   'total_value', 'total', 'grand_total', 'margin', 'advance_committed', 'direct_expense_total'];
 // Base-strip lists. direct_expense_total is intentionally NOT stripped: coordinators
 // (who cannot read project_financials) need it on the base doc for their own referral-
 // commission calc, and it is a single derived aggregate, not pricing.
 const PROJECT_MONEY_SCALARS_STRIP = ['package_cost', 'package_cost_gst', 'logistics_costs',
-  'vendor_allocations', 'purchase_orders', 'reimbursable_expenses', 'proforma_invoices',
+  'vendor_allocations', 'purchase_orders', 'reimbursable_expenses', 'proforma_invoices', 'challan_values',
   'total_value', 'total', 'grand_total', 'margin', 'advance_committed'];
 const ITEM_MONEY_FIELDS = ['rate', 'amount', 'gst_rate', 'gst_amount', 'total'];
 

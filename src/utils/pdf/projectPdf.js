@@ -5,6 +5,7 @@ import autoTable from "jspdf-autotable";
 import * as XLSX from "@e965/xlsx";
 import { formatCurrencyPDF, getLogisticsLines, calculateLEDSignalPorts, getProjectGSTBreakdown, getProjectGrandTotal, getLogHours, getHourlyRateForDate, fmtDate } from "../helpers";
 import { LOGISTICS_TYPES } from "../constants";
+import { computeChallanValue, getChallanOverride, getConsignee, isReturnable } from "../challan";
 
 export const generateQuotationPDF = async (ctx) => {
   const { selectedProject, calculateProjectTotals, canViewProjectFinancials, clients, getOrgSettings, getProjectSalesGST, stateName, addToast } = ctx;
@@ -880,6 +881,8 @@ export const generateQuotationPDF = async (ctx) => {
         pdfDoc.text(`IFSC: ${defBank.ifsc}${defBank.branch ? `  |  Branch: ${defBank.branch}` : ''}`, margin + colW + 6, y + 12);
         if (defBank.upi_id) pdfDoc.text(`UPI: ${defBank.upi_id}`, margin + colW + 6, y + 17);
         y += 34;
+      } else {
+        addToast('No bank account is saved, so this Proforma Invoice has no bank details. Add one in Admin Tools → Bank Account Details, then press Save Bank Settings.', 'info');
       }
 
       // Notes
@@ -979,15 +982,30 @@ export const generateQuotationPDF = async (ctx) => {
     }
   };
 
+  // Amounts in the challan tables: the column headers already say "Rs.".
+  const plainAmount = (n) => formatCurrencyPDF(n).replace('Rs. ', '');
+
+  /**
+   * Delivery / return challan. ctx.canViewAmounts must be true for prices and GST
+   * to be printed (challans → view_amounts). An unsaved entered total comes in as
+   * ctx.override; otherwise the total saved for the challan is used.
+   */
   export const printChallanPDF = async (challanData, ctx) => {
-  const { getOrgSettings, clients, selectedProject, challanForm, inventory } = ctx;
+  const { getOrgSettings, clients, selectedProject, inventory, canViewAmounts = false } = ctx;
     try {
         const pdfDoc = new jsPDF();
         const pageWidth = pdfDoc.internal.pageSize.width;
+        const pageHeight = pdfDoc.internal.pageSize.height;
         const orgSettings = await getOrgSettings();
         const isReturn = challanData.type === 'return';
         const displayChallanNo = isReturn ? `RET/${challanData.challan_no}` : challanData.challan_no;
         const todayStr = new Date(challanData.date).toLocaleDateString('en-IN');
+        const consignee = getConsignee(selectedProject, clients.find(c => c.id === selectedProject?.client_id));
+        const override = ctx.override !== undefined ? ctx.override : getChallanOverride(selectedProject, challanData).override;
+        const value = computeChallanValue({
+            items: challanData.items || [], projectItems: selectedProject?.items || [], override,
+            orgGstin: orgSettings?.gstin, clientGstin: consignee.gstin,
+        });
 
         // --- Header Section (Org Details) ---
         let y = 15;
@@ -996,20 +1014,20 @@ export const generateQuotationPDF = async (ctx) => {
                 pdfDoc.addImage(orgSettings.logo, 'JPEG', 14, 10, 25, 25);
             } catch (e) { console.warn("Logo add failed", e); }
         }
-        
+
         pdfDoc.setFontSize(16);
         pdfDoc.setFont("helvetica", "bold");
         pdfDoc.text(orgSettings?.name || "RENTAL OPS", 45, 18);
-        
+
         pdfDoc.setFontSize(9);
         pdfDoc.setFont("helvetica", "normal");
         const addrLines = pdfDoc.splitTextToSize(orgSettings?.address || "", 100);
         pdfDoc.text(addrLines, 45, 24);
-        
+
         let headerY = 24 + (addrLines.length * 4);
         if (orgSettings?.gstin) pdfDoc.text(`GSTIN: ${orgSettings.gstin}`, 45, headerY);
         if (orgSettings?.pan) pdfDoc.text(`PAN: ${orgSettings.pan}`, 100, headerY);
-        
+
         // Ensure we start below the header
         y = Math.max(y + 25, headerY + 10);
 
@@ -1029,27 +1047,26 @@ export const generateQuotationPDF = async (ctx) => {
         y += 5;
 
         // --- Consignee & Transport Details ---
-        const client = clients.find(c=>c.id===selectedProject.client_id);
-        
+        const transport = challanData.transport || {};
+
         // Left: Consignee
         pdfDoc.setFontSize(10);
         pdfDoc.setFont("helvetica", "bold");
         pdfDoc.text(isReturn ? "Received From (Client):" : "Consignee (Client):", 14, y);
         pdfDoc.setFont("helvetica", "normal");
-        pdfDoc.text(client?.name || '-', 14, y + 5);
-        const clientAddr = pdfDoc.splitTextToSize(client?.address || "Address not available", 80);
+        pdfDoc.text(consignee.name || '-', 14, y + 5);
+        const clientAddr = pdfDoc.splitTextToSize(consignee.address || "Address not available", 80);
         pdfDoc.text(clientAddr, 14, y + 10);
-        if (client?.gstin) pdfDoc.text(`GSTIN: ${client.gstin}`, 14, y + 10 + (clientAddr.length * 4) + 2);
+        if (consignee.gstin) pdfDoc.text(`GSTIN: ${consignee.gstin}`, 14, y + 10 + (clientAddr.length * 4) + 2);
 
         // Right: Transport & Project
-        pdfDoc.text(`Project: ${selectedProject.project_name}`, 110, y);
-        pdfDoc.text(`Venue: ${selectedProject.venue}`, 110, y + 5);
-        pdfDoc.text(isReturn ? `Return To: ${orgSettings?.address ? 'Warehouse / Office' : 'Warehouse'}` : `Dispatch To: ${challanForm.dispatch_address || selectedProject.venue}`, 110, y + 10);
-        
+        pdfDoc.text(`Project: ${selectedProject?.project_name || '-'}`, 110, y);
+        pdfDoc.text(`Venue: ${selectedProject?.venue || '-'}`, 110, y + 5);
+        pdfDoc.text(isReturn ? `Return To: ${orgSettings?.address ? 'Warehouse / Office' : 'Warehouse'}` : `Dispatch To: ${transport.dispatch_address || selectedProject?.venue || '-'}`, 110, y + 10);
+
         // Calculate Y based on address height to avoid overlap
         y = Math.max(y + 25, y + 10 + (clientAddr.length * 4) + 10);
 
-        const transport = challanData.transport || {};
         pdfDoc.rect(14, y, pageWidth - 28, 18);
         pdfDoc.setFontSize(9);
         pdfDoc.text(`Transport Mode: ${transport.mode || '-'}`, 16, y + 6);
@@ -1059,118 +1076,171 @@ export const generateQuotationPDF = async (ctx) => {
 
         // --- Inventory Table ---
         y += 25;
-        const items = (challanData.items || []).map((i, idx) => {
-            const invItem = inventory.find(inv => inv.id === i.item_id);
-            return [
-                idx + 1, 
-                `${i.item_name}\nSN: ${invItem?.serial_number || '-'}`, 
-                invItem?.hsn_code || '-',
-                i.qty, 
-                `${i.days} Days`,
-                formatCurrencyPDF(i.rate),
-                formatCurrencyPDF(i.total)
-            ];
+        const marks = value.lines.map(l => isReturnable(l, inventory.find(inv => inv.id === l.item_id)));
+        const rows = value.lines.map((l, idx) => {
+            const invItem = inventory.find(inv => inv.id === l.item_id);
+            const serials = (l.serial_numbers || []).length > 0 ? l.serial_numbers.join(', ') : (invItem?.serial_number || '-');
+            const description = [l.item_name, `SN: ${serials}`];
+            if (!isReturn) description.push(marks[idx] ? 'Returnable (on rent)' : 'Not returnable');
+            const base = [idx + 1, description.join('\n'), invItem?.hsn_code || '-', l.qty, l.days || '-'];
+            if (!canViewAmounts) return base;
+            return [...base, value.overridden ? '-' : plainAmount(l.rate), plainAmount(l.taxable), `${l.gstRate}%`, plainAmount(l.gstAmt), plainAmount(l.total)];
         });
 
-        autoTable(pdfDoc, { 
-            startY: y, 
-            head: [['#', 'Description of Goods', 'HSN/SAC', 'Qty', 'Duration', 'Rate', 'Amount']], 
-            body: items, 
+        const baseHead = ['#', 'Description', 'HSN/SAC', 'Qty', 'Days'];
+        autoTable(pdfDoc, {
+            startY: y,
+            head: [canViewAmounts ? [...baseHead, 'Rate (Rs.)', 'Taxable (Rs.)', 'GST %', 'GST (Rs.)', 'Total (Rs.)'] : baseHead],
+            body: rows,
             theme: 'grid',
             margin: { left: 14, right: 14 },
-            styles: { fontSize: 8, cellPadding: 2, overflow: 'linebreak' }, 
+            styles: { fontSize: 7.5, cellPadding: 1.5, overflow: 'linebreak' },
             headStyles: { fillColor: [50, 50, 50], textColor: 255 },
-            columnStyles: { 
-                0: { cellWidth: 8 }, 
-                1: { cellWidth: 58 }, 
-                2: { cellWidth: 14 },
+            columnStyles: canViewAmounts ? {
+                0: { cellWidth: 7 },
+                1: { cellWidth: 44 },
+                2: { cellWidth: 16 },
                 3: { cellWidth: 10, halign: 'center' },
-                4: { cellWidth: 14, halign: 'center' },
+                4: { cellWidth: 11, halign: 'center' },
                 5: { cellWidth: 18, halign: 'right' },
-                6: { cellWidth: 54, halign: 'right', cellPadding: { top: 2, bottom: 2, left: 2, right: 10 } }
+                6: { cellWidth: 22, halign: 'right' },
+                7: { cellWidth: 13, halign: 'center' },
+                8: { cellWidth: 18, halign: 'right' },
+                9: { cellWidth: 23, halign: 'right' }
+            } : {
+                0: { cellWidth: 10 },
+                2: { cellWidth: 25 },
+                3: { cellWidth: 18, halign: 'center' },
+                4: { cellWidth: 18, halign: 'center' }
             }
         });
-        
-        let finalY = ((pdfDoc.lastAutoTable && pdfDoc.lastAutoTable.finalY) || y + 50) + 10;
+        y = pdfDoc.lastAutoTable.finalY + 5;
+
+        // --- GST total for each rate ---
+        if (canViewAmounts) {
+            const heads = value.isIntra ? ['CGST (Rs.)', 'SGST (Rs.)'] : ['IGST (Rs.)'];
+            const taxCells = (r) => (value.isIntra ? [plainAmount(r.cgst), plainAmount(r.sgst)] : [plainAmount(r.igst)]);
+            autoTable(pdfDoc, {
+                startY: y,
+                head: [['GST Rate', 'Taxable (Rs.)', ...heads, 'Total GST (Rs.)', 'Total (Rs.)']],
+                body: value.byRate.map(r => [`${r.rate}%`, plainAmount(r.taxable), ...taxCells(r), plainAmount(r.gst), plainAmount(r.total)]),
+                foot: [['Total', plainAmount(value.totals.taxable), ...taxCells(value.totals), plainAmount(value.totals.gst), plainAmount(value.totals.total)]],
+                theme: 'grid',
+                pageBreak: 'avoid',
+                margin: { left: 14, right: 14 },
+                styles: { fontSize: 7.5, cellPadding: 1.5, halign: 'right' },
+                headStyles: { fillColor: [50, 50, 50], textColor: 255 },
+                footStyles: { fillColor: [235, 235, 235], textColor: 0, fontStyle: 'bold' },
+                columnStyles: { 0: { halign: 'left' } }
+            });
+            y = pdfDoc.lastAutoTable.finalY + 4;
+            pdfDoc.setFontSize(7.5);
+            pdfDoc.setFont("helvetica", "italic");
+            const note = value.overridden ? 'Item values are shares of the agreed total for this challan. ' : '';
+            pdfDoc.text(`${note}This is not a tax invoice.`, 14, y);
+            pdfDoc.setFont("helvetica", "normal");
+        }
+
+        let finalY = y + 8;
+        const makeRoom = (height) => {
+            if (finalY + height > pageHeight - 10) { pdfDoc.addPage(); finalY = 20; }
+        };
 
         if (orgSettings?.challan_terms) {
+            pdfDoc.setFontSize(8);
+            const terms = pdfDoc.splitTextToSize(orgSettings.challan_terms, pageWidth - 28);
+            makeRoom(10 + (terms.length * 3.5));
             pdfDoc.setFontSize(9);
             pdfDoc.setFont("helvetica", "bold");
             pdfDoc.text("Terms & Conditions:", 14, finalY);
             pdfDoc.setFont("helvetica", "normal");
             pdfDoc.setFontSize(8);
-            const terms = pdfDoc.splitTextToSize(orgSettings.challan_terms, pageWidth - 28);
             pdfDoc.text(terms, 14, finalY + 5);
             finalY += 10 + (terms.length * 3.5);
         }
-        
+
         // --- Footer / Declarations ---
+        let declaration;
+        if (isReturn) {
+            declaration = ['1. Material returning from project site to warehouse.', '2. Not for sale.'];
+        } else if (marks.every(Boolean)) {
+            declaration = ['1. The goods are being transported for project execution purpose only and not for sale.', '2. The goods will be returned to the consignor after completion of the project.'];
+        } else if (marks.some(Boolean)) {
+            declaration = ['1. The goods are being transported for project execution. Returnable items are not for sale.', '2. Items marked "Returnable" will be returned to the consignor after completion of the project.'];
+        } else {
+            declaration = ['1. The goods are being transported for project execution.', '2. The items on this challan are not returnable.'];
+        }
+        makeRoom(36);
         pdfDoc.setFontSize(8);
         pdfDoc.text("Declaration:", 14, finalY);
-        pdfDoc.text(isReturn ? "1. Material returning from project site to warehouse." : "1. The goods are being transported for project execution purpose only and not for sale.", 14, finalY + 5);
-        pdfDoc.text(isReturn ? "2. Not for sale." : "2. The goods will be returned to the consignor after completion of the project.", 14, finalY + 9);
-        
-        pdfDoc.setLineWidth(0.5); 
-        pdfDoc.line(14, finalY + 25, 80, finalY + 25); 
-        pdfDoc.text("Authorized Signatory", 14, finalY + 30); 
+        pdfDoc.text(declaration[0], 14, finalY + 5);
+        pdfDoc.text(declaration[1], 14, finalY + 9);
+
+        pdfDoc.setLineWidth(0.5);
+        pdfDoc.line(14, finalY + 25, 80, finalY + 25);
+        pdfDoc.text("Authorized Signatory", 14, finalY + 30);
         pdfDoc.text(`For ${orgSettings?.name || 'Company'}`, 14, finalY + 34);
 
-        pdfDoc.line(pageWidth - 90, finalY + 25, pageWidth - 14, finalY + 25); 
+        pdfDoc.line(pageWidth - 90, finalY + 25, pageWidth - 14, finalY + 25);
         pdfDoc.text(isReturn ? "Sender's Signature (Client)" : "Receiver's Signature & Stamp", pageWidth - 90, finalY + 30);
-        
-        pdfDoc.save(`${isReturn ? 'Return' : 'Delivery'}_Challan_${displayChallanNo.replace('/','-')}.pdf`);
+
+        const filename = `${isReturn ? 'Return' : 'Delivery'}_Challan_${displayChallanNo.replace(/\//g, '-')}.pdf`;
+        if (!ctx.deliver) pdfDoc.save(filename);
+        return { doc: pdfDoc, filename };
     } catch (error) {
         console.error("Challan PDF Error:", error);
         notify("Failed to generate Challan PDF. See console for details.", 'error');
     }
   };
 
-
-  export const downloadEWayBillJSON = async (ctx) => {
-  const { getOrgSettings, clients, selectedProject, challanSelection, inventory, challanForm } = ctx;
-    const orgSettings = await getOrgSettings();
-    const client = clients.find(c => c.id === selectedProject.client_id);
-    
-    if (!orgSettings || !client) return notify("Organization or Client details missing.", 'error');
-
-    const itemsToShip = (selectedProject.items || []).filter(item => (challanSelection[item.id] || 0) > 0).map(item => ({
-        ...item,
-        qty: parseInt(challanSelection[item.id])
-    }));
-
-    if (itemsToShip.length === 0) return notify("Select items first.", 'error');
-
-    const ewayData = {
+  /** E-way bill file contents, using the same values and GST as the challan. */
+  export const buildEWayBillData = ({ org, client, project, items, override = null, transport = {}, inventory = [] }) => {
+    const consignee = getConsignee(project, client);
+    const value = computeChallanValue({ items, projectItems: project?.items || [], override, orgGstin: org.gstin, clientGstin: consignee.gstin });
+    return {
         "supplyType": "O",
         "subSupplyType": "8", // Exhibition or Fairs
         "docType": "CHL",
         "docNo": "DRAFT",
         "docDate": new Date().toLocaleDateString('en-IN'),
-        "fromGstin": orgSettings.gstin || "URP",
-        "fromTrdName": orgSettings.name || "",
-        "fromAddr1": orgSettings.address || "",
-        "fromPlace": "", 
+        "fromGstin": org.gstin || "URP",
+        "fromTrdName": org.name || "",
+        "fromAddr1": org.address || "",
+        "fromPlace": "",
         "fromPincode": 100000, // Placeholder
-        "toGstin": client.gstin || "URP",
-        "toTrdName": client.name || "",
-        "toAddr1": client.address || "",
+        "toGstin": consignee.gstin || "URP",
+        "toTrdName": consignee.name || "",
+        "toAddr1": consignee.address || "",
         "toPlace": "",
         "toPincode": 100000, // Placeholder
-        "itemList": itemsToShip.map(item => ({
-            "productName": item.item_name,
-            "hsnCode": parseInt(inventory.find(i=>i.id===item.item_id)?.hsn_code || 0),
-            "quantity": parseInt(item.qty),
+        "itemList": value.lines.map(line => ({
+            "productName": line.item_name,
+            "hsnCode": parseInt(inventory.find(i=>i.id===line.item_id)?.hsn_code || 0),
+            "quantity": parseInt(line.qty),
             "qtyUnit": "NOS",
-            "taxableAmount": parseFloat(item.amount),
-            "sgstRate": 0, "cgstRate": 0, "igstRate": 0 // Rates to be filled by user in portal if needed
+            "taxableAmount": line.taxable,
+            "sgstRate": value.isIntra ? line.gstRate / 2 : 0,
+            "cgstRate": value.isIntra ? line.gstRate / 2 : 0,
+            "igstRate": value.isIntra ? 0 : line.gstRate
         })),
-        "transMode": challanForm.mode === 'Road' ? 1 : challanForm.mode === 'Rail' ? 2 : challanForm.mode === 'Air' ? 3 : 4,
+        "transMode": transport.mode === 'Road' ? 1 : ['Rail', 'Train'].includes(transport.mode) ? 2 : transport.mode === 'Air' ? 3 : 4,
         "transDistance": 0,
         "transporterName": "",
-        "transDocNo": challanForm.eway_bill || "",
+        "transDocNo": transport.eway_bill || "",
         "transDocDate": new Date().toLocaleDateString('en-IN'),
-        "vehicleNo": challanForm.vehicle_no || ""
+        "vehicleNo": transport.vehicle_no || ""
     };
+  };
+
+  export const downloadEWayBillJSON = async (ctx) => {
+  const { getOrgSettings, clients, selectedProject, items, override, inventory, challanForm } = ctx;
+    const orgSettings = await getOrgSettings();
+    const client = clients.find(c => c.id === selectedProject.client_id);
+
+    if (!orgSettings || !client) return notify("Organization or Client details missing.", 'error');
+    if (items.length === 0) return notify("Select items first.", 'error');
+
+    const ewayData = buildEWayBillData({ org: orgSettings, client, project: selectedProject, items, override, transport: challanForm, inventory });
 
     const blob = new Blob([JSON.stringify(ewayData, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);

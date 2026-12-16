@@ -6,6 +6,7 @@ import {
   Calendar, Building2, Hash, Tag, Download, ExternalLink
 } from 'lucide-react';
 import { formatCurrency } from '../utils/helpers';
+import { computeChallanValue, getChallanOverride } from '../utils/challan';
 import { can } from '../utils/permissions';
 import { Modal } from '../components/Shared';
 import { useNavigate } from 'react-router-dom';
@@ -105,7 +106,8 @@ const DocumentsHub = ({ projects = [], clients = [], role, currentEmpId = null, 
           vendorName:  '—',
           status:      c.type === 'return' ? 'Returned' : 'Delivered',
           amount:      null,
-          items:       c.items || [],
+          // Priced for the quantity on the challan, or from its entered total.
+          items:       computeChallanValue({ items: c.items || [], projectItems: p.items || [], override: getChallanOverride(p, c).override }).lines.map(l => ({ ...l, amount: l.taxable })),
           transport:   c.transport || {},
           _raw:        c,
           _project:    p,
