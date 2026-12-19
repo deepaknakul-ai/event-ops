@@ -34,7 +34,7 @@ import LocationTracker from './components/LocationTracker';
 import { useChatUnread } from './utils/useChatUnread';
 import { LoadingSpinner, ConfirmationModal, ConfirmDeleteModal, Toast, Modal, GSTINField } from './components/Shared';
 import NavItem from './components/NavItem';
-import { partitionRules } from './utils/aiAccountant';
+import { postableDue } from './utils/recurringView';
 // Route pages are code-split (React.lazy) so heavy modules (PDF/Excel/charts and
 // the large Accounting/Projects pages) load on demand instead of in the main bundle.
 const Dashboard = lazy(() => import('./pages/Dashboard'));
@@ -1687,7 +1687,8 @@ const [payroll, setPayroll] = useState([]);
     if (!role || !can(effectiveRole, 'finance', 'view')) return;
     if (!Array.isArray(recurringRules) || recurringRules.length === 0) return;
     const today = new Date().toISOString().slice(0, 10);
-    const { due } = partitionRules(recurringRules, today);
+    // Only rules someone has to post; template schedules are drafted by the server.
+    const due = postableDue(recurringRules, today);
     if (due.length === 0) return;
     recurringNoticeShownRef.current = true;
     addToast(`${due.length} recurring ${due.length === 1 ? 'rule is' : 'rules are'} due to post. Open Accounts → Recurring Entries to review.`, 'info');

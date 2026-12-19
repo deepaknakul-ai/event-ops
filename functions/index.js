@@ -49,6 +49,7 @@ const {
   pickLedgerFields,
 } = require('./ledger-project');
 const { resolvePaymentTarget } = require('./payment-reference.cjs');
+const { vendorProjectsFrom, buildVendorPortal } = require('./portal-vendor.cjs');
 const {
   createCodec,
   isValidCollectionName,
@@ -1594,11 +1595,17 @@ exports.getPortalData = onCall(
       (jeSnap.docs || []).map((d) => ({ id: d.id, ...d.data() })), nameSet);
     const openingBalance = projectOpeningBalance((obSnap && obSnap.exists) ? obSnap.data() : null);
 
+    // A party that is ONLY a vendor has no client side: its opening balance and
+    // journal entries are what WE owe (or have settled), so they belong in the
+    // vendor block below. Folding them here showed a vendor's credit opening
+    // balance as money "Received" with a negative Outstanding.
+    const isVendor = client.type === 'Vendor' || client.type === 'Both';
+    const pureVendor = client.type === 'Vendor';
     const folded = foldPartyLedgerAdjustments({
       billed: totals.billed,
       received: totals.received,
-      journalRows,
-      openingBalance,
+      journalRows: pureVendor ? [] : journalRows,
+      openingBalance: pureVendor ? null : openingBalance,
     });
     if (folded.creditRows.length) {
       payments.push(...folded.creditRows);
@@ -1606,48 +1613,29 @@ exports.getPortalData = onCall(
     }
     const { billed, received } = folded;
 
-    const isVendor = client.type === 'Vendor' || client.type === 'Both';
     let vendor = null;
     if (isVendor) {
-      // Same canonical basis the staff dashboard and the books use (mirrors
-      // helpers.getVendorBilled / getProjectOutsourcing): ACTIVE purchase orders at
-      // their effective cost — an Accepted/Verified vendor invoice wins over the
-      // committed PO price — plus only those allocations NOT yet linked to a PO.
-      // Summing raw allocations showed a vendor ZERO owing when the job had been
-      // raised as a PO, and kept showing a stale allocation price after a PO
-      // renegotiated it, so the portal disagreed with what staff saw.
-      const jobs = []; let vBilled = 0;
-      for (const d of projSnap.docs) {
-        const p = await mergeProjectFin(appId, d.id, d.data()); // money from the gated sibling (base scrubbed)
-        (p.purchase_orders || []).forEach((po) => {
-          if (!po || po.vendor_id !== cid || po.status === 'Cancelled') return;
-          // New PI flow: the linked Purchase Invoice's slim summary is stamped on
-          // the PO (and kept in sync on status change). A Verified PI supersedes
-          // the committed PO price — mirrors helpers.getEffectivePOCost level 1a.
-          const pis = po.purchase_invoice_summary;
-          const usePis = pis && (pis.status === 'Verified' || pis.status === 'Accepted') && Number(pis.total || 0) > 0;
-          const inv = po.vendor_invoice;
-          const useInv = inv && (inv.status === 'Accepted' || inv.status === 'Verified') && Number(inv.total_amount || 0) > 0;
-          let amt;
-          if (usePis) amt = Number(pis.total || 0);
-          else if (useInv) amt = Number(inv.total_amount || 0);
-          else if (Number(po.package_cost || 0) > 0) {
-            const base = Number(po.package_cost || 0);
-            const gst = po.gst_amount != null ? Number(po.gst_amount) : base * (Number(po.package_cost_gst ?? 0) / 100);
-            amt = base + gst;
-          } else amt = Number(po.amount || 0);
-          jobs.push({ project: p.project_name || '', item: po.po_no ? `PO ${po.po_no}` : 'Purchase Order', amount: amt });
-          vBilled += amt;
-        });
-        (p.vendor_allocations || []).forEach((a) => {
-          if (!a || a.vendor_id !== cid || a.po_id) return; // PO-linked → counted above
-          const amt = Number(a.tax_amount != null ? a.tax_amount : (a.amount || 0));
-          jobs.push({ project: p.project_name || '', item: a.item_name || '', amount: amt });
-          vBilled += amt;
-        });
-      }
+      // A vendor's purchase orders are embedded in OTHER parties' projects (and,
+      // since the field-split, in their project_financials sibling), so every
+      // project has to be read - exactly as the public ledger (getLedgerData)
+      // does. Looking only at projects where this party is the CLIENT found no
+      // orders at all: Job Value 0 and a negative balance.
+      // Same basis the staff dashboard uses (helpers.getVendorBilled): active POs
+      // at their effective cost, plus allocations not yet linked to a PO.
+      const [allProjSnap, finSnap] = await Promise.all([
+        db.collection(`artifacts/${appId}/public/data/projects`).get(),
+        db.collection(`artifacts/${appId}/public/data/project_financials`).get().catch(() => ({ docs: [] })),
+      ]);
+      const toDocs = (s) => (s.docs || []).map((d) => ({ id: d.id, data: d.data() }));
       const vPaid = (vpaySnap.docs || []).reduce((s, d) => s + Number(d.data().amount || 0), 0);
-      vendor = { jobs, billed: vBilled, paid: vPaid, balance: vBilled - vPaid };
+      vendor = buildVendorPortal({
+        projects: vendorProjectsFrom(toDocs(allProjSnap), toDocs(finSnap)),
+        vendorId: cid,
+        paid: vPaid,
+        journalRows,
+        openingBalance,
+        foldLedger: pureVendor,
+      });
     }
 
     return {

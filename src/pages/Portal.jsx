@@ -48,6 +48,10 @@ const Portal = () => {
   }
 
   const { party, org, summary, projects, invoices, payments, vendor, isVendor } = state.data;
+  // A party that is only a vendor has no client side to show: no "Total Billed",
+  // invoices or receipts. Their figures are in the Vendor Engagement block.
+  const showClientSide = !(party.type === 'Vendor' && projects.length === 0 && invoices.length === 0 && payments.length === 0);
+  const vendorAdj = vendor?.adjustments || { credit: 0, debit: 0 };
   const statusColor = (s) => ({
     Quoted: 'bg-slate-100 text-slate-600', Confirmed: 'bg-blue-100 text-blue-700', Ongoing: 'bg-amber-100 text-amber-700',
     Completed: 'bg-emerald-100 text-emerald-700', Closed: 'bg-emerald-100 text-emerald-700', Cancelled: 'bg-red-100 text-red-600',
@@ -77,6 +81,7 @@ const Portal = () => {
           {party.address && <div className="text-xs text-slate-500 mt-0.5 whitespace-pre-line">{party.address}</div>}
         </div>
 
+        {showClientSide && (<>
         {/* Summary */}
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
           <div className="rounded-xl border border-slate-200 bg-white p-4"><div className="text-[11px] font-medium text-slate-500">Total Billed</div><div className="mt-1 text-lg font-bold text-slate-800">{formatCurrency(summary.billed)}</div></div>
@@ -132,6 +137,8 @@ const Portal = () => {
           )}
         </Section>
 
+        </>)}
+
         {/* Vendor engagement */}
         {isVendor && vendor && (
           <Section icon={<CheckCircle2 size={16} className="text-amber-600" />} title="Vendor Engagement">
@@ -140,6 +147,14 @@ const Portal = () => {
               <div><div className="text-[11px] text-slate-500">Paid</div><div className="font-bold text-emerald-700">{formatCurrency(vendor.paid)}</div></div>
               <div><div className="text-[11px] text-slate-500">Balance</div><div className={`font-bold ${vendor.balance > 0.5 ? 'text-amber-700' : 'text-slate-800'}`}>{formatCurrency(vendor.balance)}</div></div>
             </div>
+            {(vendorAdj.credit > 0.005 || vendorAdj.debit > 0.005) && (
+              <div className="px-3 pb-3 text-xs text-slate-500">
+                Balance also includes your opening balance and other entries on your account:
+                {vendorAdj.credit > 0.005 ? ` ${formatCurrency(vendorAdj.credit)} added` : ''}
+                {vendorAdj.credit > 0.005 && vendorAdj.debit > 0.005 ? ',' : ''}
+                {vendorAdj.debit > 0.005 ? ` ${formatCurrency(vendorAdj.debit)} deducted` : ''}.
+              </div>
+            )}
             {vendor.jobs.length > 0 && (
               <Table head={['Project', 'Item', 'Amount']}>
                 {vendor.jobs.map((j, idx) => (

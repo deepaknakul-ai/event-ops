@@ -1,15 +1,15 @@
-import React, { useMemo, useState } from 'react';
-import { addDoc, collection, deleteDoc, doc, updateDoc } from 'firebase/firestore';
+import React, { useMemo, useRef, useState } from 'react';
+import { addDoc, collection, deleteDoc, doc, runTransaction, updateDoc } from 'firebase/firestore';
 import * as XLSX from '@e965/xlsx';
 import { CalendarSync, Play, Edit, Trash2, Plus, AlertTriangle, CheckCircle, Download } from 'lucide-react';
 import {
   computeNextRun,
   dueRuns,
-  partitionRules,
   parseRecurringPhrase,
 } from '../utils/aiAccountant';
 import { generateJournalVoucherNumber } from '../utils/accounting';
-import { formatCurrency, getFYFromDate } from '../utils/helpers';
+import { formatCurrency, fmtDate } from '../utils/helpers';
+import { buildRecurringRows, scheduleText, recurringRunId, recurringVoucher, rulePostBlocker } from '../utils/recurringView';
 import { isFYLocked } from '../utils/fyLock';
 import { can } from '../utils/permissions';
 import { ConfirmDeleteModal } from '../components/Shared';
@@ -22,15 +22,11 @@ const FREQUENCIES = [
   { value: 'yearly',    label: 'Yearly' },
 ];
 
-const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-
 const emptyForm = () => ({
   name: '',
   active: true,
   frequency: 'monthly',
   interval: 1,
-  dayOfMonth: 1,
-  dayOfWeek: 1,
   startDate: new Date().toISOString().slice(0, 10),
   endDate: '',
   narration: '',
@@ -54,12 +50,6 @@ const ruleFromForm = (form) => {
       amount: parseFloat(form.amount || 0),
     },
   };
-  if (form.frequency === 'weekly') {
-    clean.dayOfWeek = Math.max(0, Math.min(6, parseInt(form.dayOfWeek || 0, 10)));
-  }
-  if (['monthly', 'quarterly', 'yearly'].includes(form.frequency)) {
-    clean.dayOfMonth = Math.max(1, Math.min(31, parseInt(form.dayOfMonth || 1, 10)));
-  }
   return clean;
 };
 
@@ -78,11 +68,15 @@ const RecurringEntries = ({
   const [form, setForm] = useState(emptyForm());
   const [editingId, setEditingId] = useState(null);
   const [posting, setPosting] = useState(false);
+  const postingRef = useRef(false); // stops a second click before the screen has redrawn
   const [deleteModal, setDeleteModal] = useState({ isOpen: false, rule: null });
   const [phrase, setPhrase] = useState('');
 
   const today = new Date().toISOString().slice(0, 10);
-  const partition = useMemo(() => partitionRules(recurringRules, today), [recurringRules, today]);
+  // Rows are { rule, runs, next, auto }: the tables and buttons below must be
+  // given row.rule (the saved rule), never the row itself.
+  const rows = useMemo(() => buildRecurringRows(recurringRules, today), [recurringRules, today]);
+  const postable = rows.due.filter((row) => !row.auto);
   const accountOptions = useMemo(
     () => (chartOfAccounts || []).map((a) => a.name).filter(Boolean).sort(),
     [chartOfAccounts]
@@ -91,7 +85,8 @@ const RecurringEntries = ({
   const applyPhrase = () => {
     const hint = parseRecurringPhrase(phrase, today);
     if (!hint) { addToast?.('Could not parse recurrence phrase.', 'warn'); return; }
-    setForm((f) => ({ ...f, frequency: hint.frequency, interval: hint.interval || 1, dayOfMonth: hint.dayOfMonth || f.dayOfMonth, startDate: hint.startDate || f.startDate }));
+    // The phrase's day ("on the 10th") is already worked into the start date.
+    setForm((f) => ({ ...f, frequency: hint.frequency, interval: hint.interval || 1, startDate: hint.startDate || f.startDate }));
   };
 
   const resetForm = () => { setForm(emptyForm()); setEditingId(null); };
@@ -103,8 +98,6 @@ const RecurringEntries = ({
       active: rule.active !== false,
       frequency: rule.frequency || 'monthly',
       interval: rule.interval || 1,
-      dayOfMonth: rule.dayOfMonth || 1,
-      dayOfWeek: rule.dayOfWeek ?? 1,
       startDate: rule.startDate || today,
       endDate: rule.endDate || '',
       narration: rule.template?.narration || '',
@@ -123,7 +116,8 @@ const RecurringEntries = ({
     if (!(amt > 0)) return addToast?.('Amount must be > 0', 'warn');
 
     const clean = ruleFromForm(form);
-    const nextRun = computeNextRun({ ...clean, lastRunDate: null }, today);
+    const editing = editingId ? recurringRules.find((r) => r.id === editingId) : null;
+    const nextRun = computeNextRun({ ...clean, lastRunDate: editing?.lastRunDate || null }, today);
 
     try {
       if (editingId) {
@@ -145,12 +139,16 @@ const RecurringEntries = ({
   };
 
   const toggleActive = async (rule) => {
-    if (!canEdit) return;
-    const ref = doc(db, 'artifacts', appId, 'public', 'data', 'recurring_rules', rule.id);
+    if (!canEdit || !rule?.id) return;
+    // A rule saved without the field counts as active, so "not active" must be
+    // worked out from that, or Pause would do nothing for it.
+    const wasActive = rule.active !== false;
     try {
-      await updateDoc(ref, { active: !rule.active, updated_at: new Date().toISOString() });
-      logAction?.('recurring_rules', 'update', rule.id, { active: !rule.active }, `${rule.active ? 'Paused' : 'Resumed'} ${rule.name}`);
-    } catch (err) { console.error(err); addToast?.('Failed to toggle', 'error'); }
+      const ref = doc(db, 'artifacts', appId, 'public', 'data', 'recurring_rules', rule.id);
+      await updateDoc(ref, { active: !wasActive, updated_at: new Date().toISOString() });
+      logAction?.('recurring_rules', 'update', rule.id, { active: !wasActive }, `${wasActive ? 'Paused' : 'Resumed'} ${rule.name}`);
+      addToast?.(`${wasActive ? 'Paused' : 'Resumed'} "${rule.name || 'rule'}"`, 'success');
+    } catch (err) { console.error(err); addToast?.('Could not change the rule: ' + (err?.message || 'error'), 'error'); }
   };
 
   const confirmDelete = async () => {
@@ -164,63 +162,73 @@ const RecurringEntries = ({
     setDeleteModal({ isOpen: false, rule: null });
   };
 
-  const postRule = async (rule) => {
-    if (!canEdit) return;
-    const due = dueRuns(rule, today);
-    if (due.length === 0) { addToast?.('No runs due', 'info'); return; }
-    setPosting(true);
-    let posted = 0;
-    let skippedLocked = 0;
-    try {
-      for (const runDate of due) {
-        if (isFYLocked(runDate, lockedFYs)) { skippedLocked++; continue; }
-        const voucherNo = await generateJournalVoucherNumber({ db, appId, dateStr: runDate });
-        const amount = Number(rule.template?.amount || 0);
-        if (!(amount > 0)) continue;
-        const payload = {
-          voucher_no: voucherNo,
-          fy: getFYFromDate(runDate),
-          date: runDate,
-          narration: rule.template?.narration || rule.name,
-          source: 'recurring_rule',
-          status: 'posted',
-          entries: [{
-            debitAccount: rule.template.debitAccount,
-            creditAccount: rule.template.creditAccount,
-            amount,
-          }],
-          recurring_rule_id: rule.id,
-          created_by: user?.uid || '',
-          created_at: new Date().toISOString(),
-        };
-        const ref = await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'journal_entries'), payload);
-        logAction?.('journal_entries', 'create', ref.id, payload, `Recurring JV ${voucherNo} (${rule.name})`);
-        posted++;
+  // Posts every due run of one rule. Each run has ONE fixed voucher id and is
+  // saved together with the rule's "last run" date, so a run can never be posted
+  // twice: not by a second click, not by a second person, and not by trying
+  // again after a failure part-way through.
+  const postRuns = async (rule) => {
+    const result = { posted: 0, already: 0, locked: 0 };
+    const ruleRef = doc(db, 'artifacts', appId, 'public', 'data', 'recurring_rules', rule.id);
+    for (const runDate of dueRuns(rule, today)) {
+      const advance = { lastRunDate: runDate, nextRun: computeNextRun({ ...rule, lastRunDate: runDate }, runDate), updated_at: new Date().toISOString() };
+      if (isFYLocked(runDate, lockedFYs)) {
+        // A closed or locked year takes no new entries; move on past this run.
+        await updateDoc(ruleRef, advance);
+        result.locked += 1;
+        continue;
       }
-      const lastRunDate = due[due.length - 1];
-      const updated = { ...rule, lastRunDate };
-      const nextRun = computeNextRun(updated, lastRunDate);
-      await updateDoc(
-        doc(db, 'artifacts', appId, 'public', 'data', 'recurring_rules', rule.id),
-        { lastRunDate, nextRun, updated_at: new Date().toISOString() }
-      );
-      if (skippedLocked > 0) {
-        addToast?.(`Posted ${posted}; skipped ${skippedLocked} run${skippedLocked === 1 ? '' : 's'} in locked FY`, 'warn');
+      const jvRef = doc(db, 'artifacts', appId, 'public', 'data', 'journal_entries', recurringRunId(rule.id, runDate));
+      const voucherNo = await generateJournalVoucherNumber({ db, appId, dateStr: runDate });
+      const payload = recurringVoucher(rule, runDate, { voucherNo, uid: user?.uid, now: new Date().toISOString() });
+      const created = await runTransaction(db, async (tx) => {
+        const existing = await tx.get(jvRef);
+        tx.update(ruleRef, advance);
+        if (existing.exists()) return false;
+        tx.set(jvRef, payload);
+        return true;
+      });
+      if (created) {
+        logAction?.('journal_entries', 'create', jvRef.id, payload, `Recurring JV ${voucherNo} (${rule.name})`);
+        result.posted += 1;
       } else {
-        addToast?.(`Posted ${posted} run${posted === 1 ? '' : 's'} for "${rule.name}"`, 'success');
+        result.already += 1;
       }
+    }
+    return result;
+  };
+
+  const reportPosting = (label, r) => {
+    const parts = [`Posted ${r.posted} run${r.posted === 1 ? '' : 's'} for ${label}`];
+    if (r.already) parts.push(`${r.already} already in the books`);
+    if (r.locked) parts.push(`${r.locked} skipped (year closed or locked)`);
+    addToast?.(parts.join('; '), r.locked ? 'warn' : 'success');
+  };
+
+  const runPosting = async (rules, label) => {
+    if (!canEdit || postingRef.current) return;
+    postingRef.current = true;
+    setPosting(true);
+    const total = { posted: 0, already: 0, locked: 0 };
+    try {
+      for (const rule of rules) {
+        const blocker = rulePostBlocker(rule);
+        if (blocker) { addToast?.(`${rule.name || 'Rule'}: ${blocker}`, 'warn'); continue; }
+        const r = await postRuns(rule);
+        total.posted += r.posted; total.already += r.already; total.locked += r.locked;
+      }
+      if (total.posted || total.already || total.locked) reportPosting(label, total);
+      else if (rules.length === 1 && !rulePostBlocker(rules[0])) addToast?.('No runs due', 'info');
     } catch (err) {
       console.error(err);
-      addToast?.('Failed to post some runs', 'error');
+      // Runs saved before the failure are kept and will not be posted again.
+      addToast?.(`Posting stopped: ${err?.message || 'error'}. ${total.posted} run${total.posted === 1 ? '' : 's'} posted before it; press Post again for the rest.`, 'error');
     }
+    postingRef.current = false;
     setPosting(false);
   };
 
-  const postAllDue = async () => {
-    for (const rule of partition.due) {
-      await postRule(rule);
-    }
-  };
+  const postRule = (rule) => runPosting([rule], `"${rule.name || 'rule'}"`);
+  const postAllDue = () => runPosting(postable.map((row) => row.rule), `${postable.length} rule${postable.length === 1 ? '' : 's'}`);
 
   const exportXLSX = () => {
     const rows = (recurringRules || []).map((r) => ({
@@ -228,8 +236,8 @@ const RecurringEntries = ({
       Active: r.active === false ? 'No' : 'Yes',
       Frequency: r.frequency || '',
       Interval: r.interval || 1,
-      'Day of Month': r.dayOfMonth || '',
-      'Day of Week': r.dayOfWeek != null ? WEEKDAYS[r.dayOfWeek] : '',
+      Schedule: scheduleText(r),
+      Type: r.template_id ? 'From template (automatic drafts)' : 'Posted from this page',
       'Start Date': r.startDate || '',
       'End Date': r.endDate || '',
       'Next Run': r.nextRun || '',
@@ -245,18 +253,6 @@ const RecurringEntries = ({
     XLSX.writeFile(wb, `recurring-rules-${new Date().toISOString().slice(0, 10)}.xlsx`);
   };
 
-  const describeSchedule = (rule) => {
-    const every = rule.interval > 1 ? `every ${rule.interval} ` : 'every ';
-    switch (rule.frequency) {
-      case 'daily':     return `${every}${rule.interval > 1 ? 'days' : 'day'}`;
-      case 'weekly':    return `${every}${rule.interval > 1 ? 'weeks' : 'week'} on ${WEEKDAYS[rule.dayOfWeek ?? 1]}`;
-      case 'monthly':   return `${every}${rule.interval > 1 ? 'months' : 'month'} on day ${rule.dayOfMonth || 1}`;
-      case 'quarterly': return `${every}${rule.interval > 1 ? 'quarters' : 'quarter'} on day ${rule.dayOfMonth || 1}`;
-      case 'yearly':    return `${every}${rule.interval > 1 ? 'years' : 'year'} on day ${rule.dayOfMonth || 1}`;
-      default:          return rule.frequency;
-    }
-  };
-
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -266,13 +262,13 @@ const RecurringEntries = ({
           </h2>
           <p className="text-xs text-slate-500 mt-1">Automate repetitive journal entries like rent, salaries, or EMIs. Post all due runs in one click.</p>
         </div>
-        {partition.due.length > 0 && canEdit && (
+        {postable.length > 0 && canEdit && (
           <button
             onClick={postAllDue}
             disabled={posting}
             className="flex items-center gap-2 rounded-lg bg-indigo-600 text-white px-4 py-2 text-sm font-semibold shadow-sm hover:bg-indigo-700 disabled:opacity-50"
           >
-            <Play size={14} /> Post all {partition.due.length} due
+            <Play size={14} /> Post all {postable.length} due
           </button>
         )}
         {recurringRules.length > 0 && (
@@ -319,23 +315,10 @@ const RecurringEntries = ({
               <label className="text-[11px] font-semibold text-slate-500 uppercase">Every N periods</label>
               <input type="number" min="1" value={form.interval} onChange={(e) => setForm({ ...form, interval: e.target.value })} className="w-full rounded-md border border-slate-300 px-2 py-1.5 text-sm" />
             </div>
-            {['monthly', 'quarterly', 'yearly'].includes(form.frequency) && (
-              <div>
-                <label className="text-[11px] font-semibold text-slate-500 uppercase">Day of Month</label>
-                <input type="number" min="1" max="31" value={form.dayOfMonth} onChange={(e) => setForm({ ...form, dayOfMonth: e.target.value })} className="w-full rounded-md border border-slate-300 px-2 py-1.5 text-sm" />
-              </div>
-            )}
-            {form.frequency === 'weekly' && (
-              <div>
-                <label className="text-[11px] font-semibold text-slate-500 uppercase">Day of Week</label>
-                <select value={form.dayOfWeek} onChange={(e) => setForm({ ...form, dayOfWeek: e.target.value })} className="w-full rounded-md border border-slate-300 px-2 py-1.5 text-sm">
-                  {WEEKDAYS.map((w, i) => <option key={w} value={i}>{w}</option>)}
-                </select>
-              </div>
-            )}
             <div>
               <label className="text-[11px] font-semibold text-slate-500 uppercase">Start Date</label>
               <input type="date" value={form.startDate} onChange={(e) => setForm({ ...form, startDate: e.target.value })} className="w-full rounded-md border border-slate-300 px-2 py-1.5 text-sm" />
+              <p className="mt-1 text-[11px] text-slate-500">First entry on this date, then {scheduleText(form)}.</p>
             </div>
             <div>
               <label className="text-[11px] font-semibold text-slate-500 uppercase">End Date <span className="text-slate-400 font-normal">(optional)</span></label>
@@ -378,14 +361,12 @@ const RecurringEntries = ({
         title="Due Now"
         icon={<AlertTriangle size={16} className="text-amber-600" />}
         emptyText="Nothing due. You're all caught up."
-        rules={partition.due}
-        today={today}
+        rows={rows.due}
         canEdit={canEdit}
         onPost={postRule}
         onEdit={startEdit}
         onToggle={toggleActive}
         onDelete={(rule) => setDeleteModal({ isOpen: true, rule })}
-        describe={describeSchedule}
         posting={posting}
         highlight="amber"
       />
@@ -395,37 +376,54 @@ const RecurringEntries = ({
         title="Upcoming"
         icon={<CheckCircle size={16} className="text-emerald-600" />}
         emptyText="No upcoming rules."
-        rules={partition.upcoming}
-        today={today}
+        rows={rows.upcoming}
         canEdit={canEdit}
-        onPost={postRule}
         onEdit={startEdit}
         onToggle={toggleActive}
         onDelete={(rule) => setDeleteModal({ isOpen: true, rule })}
-        describe={describeSchedule}
         posting={posting}
         highlight="emerald"
       />
+
+      {/* Paused or finished: listed so they can be resumed or deleted */}
+      {rows.idle.length > 0 && (
+        <RuleSection
+          title="Paused or Finished"
+          icon={<CalendarSync size={16} className="text-slate-500" />}
+          emptyText=""
+          rows={rows.idle}
+          canEdit={canEdit}
+          onEdit={startEdit}
+          onToggle={toggleActive}
+          onDelete={(rule) => setDeleteModal({ isOpen: true, rule })}
+          posting={posting}
+          highlight="slate"
+        />
+      )}
 
       <ConfirmDeleteModal
         isOpen={deleteModal.isOpen}
         onClose={() => setDeleteModal({ isOpen: false, rule: null })}
         onConfirm={confirmDelete}
-        itemName={deleteModal.rule?.name || 'this rule'}
+        title="Delete recurring rule"
+        message={`Delete "${deleteModal.rule?.name || 'this rule'}"? It will make no more entries. Entries it has already posted stay in the books.`}
       />
     </div>
   );
 };
 
-const RuleSection = ({ title, icon, emptyText, rules, canEdit, onPost, onEdit, onToggle, onDelete, describe, posting, highlight }) => {
-  const headerColor = highlight === 'amber' ? 'bg-amber-50 border-amber-200' : 'bg-emerald-50 border-emerald-200';
+const HEADER_COLORS = { amber: 'bg-amber-50 border-amber-200', emerald: 'bg-emerald-50 border-emerald-200', slate: 'bg-slate-50 border-slate-200' };
+
+// `rows` are { rule, runs, next, auto, reason } from buildRecurringRows. Every
+// button is handed row.rule, the saved rule.
+const RuleSection = ({ title, icon, emptyText, rows, canEdit, onPost, onEdit, onToggle, onDelete, posting, highlight }) => {
   return (
     <div className="rounded-xl border border-slate-200 bg-white shadow-sm overflow-hidden">
-      <div className={`px-4 py-2 border-b ${headerColor} flex items-center gap-2`}>
+      <div className={`px-4 py-2 border-b ${HEADER_COLORS[highlight] || HEADER_COLORS.slate} flex items-center gap-2`}>
         {icon}
-        <h3 className="text-sm font-bold text-slate-700">{title} <span className="text-slate-400 font-normal">({rules.length})</span></h3>
+        <h3 className="text-sm font-bold text-slate-700">{title} <span className="text-slate-400 font-normal">({rows.length})</span></h3>
       </div>
-      {rules.length === 0 ? (
+      {rows.length === 0 ? (
         <div className="px-4 py-6 text-center text-xs text-slate-400">{emptyText}</div>
       ) : (
         <div className="overflow-x-auto">
@@ -434,7 +432,7 @@ const RuleSection = ({ title, icon, emptyText, rules, canEdit, onPost, onEdit, o
               <tr>
                 <th className="px-3 py-2 text-left">Name</th>
                 <th className="px-3 py-2 text-left">Schedule</th>
-                <th className="px-3 py-2 text-left">Next Run</th>
+                <th className="px-3 py-2 text-left">{highlight === 'amber' ? 'Due' : 'Next Run'}</th>
                 <th className="px-3 py-2 text-right">Amount</th>
                 <th className="px-3 py-2 text-left">Entries</th>
                 <th className="px-3 py-2 text-center">Status</th>
@@ -442,35 +440,51 @@ const RuleSection = ({ title, icon, emptyText, rules, canEdit, onPost, onEdit, o
               </tr>
             </thead>
             <tbody>
-              {rules.map((rule) => (
+              {rows.map(({ rule, runs, next, auto, reason }) => (
                 <tr key={rule.id} className="border-t border-slate-100 hover:bg-slate-50">
-                  <td className="px-3 py-2 font-medium text-slate-800">{rule.name}</td>
-                  <td className="px-3 py-2 text-xs text-slate-600">{describe(rule)}</td>
-                  <td className="px-3 py-2 text-xs text-slate-600">{rule.nextRun || '—'}</td>
-                  <td className="px-3 py-2 text-right font-mono text-slate-700">{formatCurrency(rule.template?.amount || 0)}</td>
+                  <td className="px-3 py-2 font-medium text-slate-800">{rule.name || '(no name)'}</td>
+                  <td className="px-3 py-2 text-xs text-slate-600">{scheduleText(rule)}</td>
+                  <td className="px-3 py-2 text-xs text-slate-600">
+                    {runs.length > 0 ? (
+                      <>
+                        <div className="font-semibold text-amber-700">{runs.length} run{runs.length === 1 ? '' : 's'} due</div>
+                        <div>{runs.length <= 3 ? runs.map((d) => fmtDate(d)).join(', ') : `${fmtDate(runs[0])} to ${fmtDate(runs[runs.length - 1])}`}</div>
+                      </>
+                    ) : (next ? fmtDate(next) : (reason === 'ended' ? 'Finished' : '—'))}
+                  </td>
+                  <td className="px-3 py-2 text-right font-mono text-slate-700">{auto ? '—' : formatCurrency(rule.template?.amount || 0)}</td>
                   <td className="px-3 py-2 text-xs text-slate-500">
-                    <div>Dr: {rule.template?.debitAccount || '—'}</div>
-                    <div>Cr: {rule.template?.creditAccount || '—'}</div>
+                    {auto ? <div>From a saved template</div> : (
+                      <>
+                        <div>Dr: {rule.template?.debitAccount || '—'}</div>
+                        <div>Cr: {rule.template?.creditAccount || '—'}</div>
+                      </>
+                    )}
                   </td>
                   <td className="px-3 py-2 text-center">
-                    <span className={`inline-block text-[10px] font-semibold px-2 py-0.5 rounded-full ${rule.active === false ? 'bg-slate-200 text-slate-600' : 'bg-emerald-100 text-emerald-700'}`}>
-                      {rule.active === false ? 'Paused' : 'Active'}
+                    <span className={`inline-block text-[10px] font-semibold px-2 py-0.5 rounded-full ${rule.active === false || reason === 'ended' ? 'bg-slate-200 text-slate-600' : 'bg-emerald-100 text-emerald-700'}`}>
+                      {rule.active === false ? 'Paused' : (reason === 'ended' ? 'Finished' : 'Active')}
                     </span>
                   </td>
                   <td className="px-3 py-2 text-right space-x-1">
-                    {highlight === 'amber' && canEdit && (
+                    {auto && runs.length > 0 && <span className="text-[11px] text-slate-500">Drafts are made automatically each night</span>}
+                    {onPost && !auto && runs.length > 0 && canEdit && (
                       <button onClick={() => onPost(rule)} disabled={posting} title="Post due runs" className="inline-flex items-center gap-1 rounded-md bg-indigo-600 text-white px-2 py-1 text-[11px] font-semibold hover:bg-indigo-700 disabled:opacity-50">
                         <Play size={11} /> Post
                       </button>
                     )}
                     {canEdit && (
                       <>
-                        <button onClick={() => onToggle(rule)} title={rule.active === false ? 'Resume' : 'Pause'} className="rounded-md border border-slate-200 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100">
-                          {rule.active === false ? 'Resume' : 'Pause'}
-                        </button>
-                        <button onClick={() => onEdit(rule)} title="Edit" className="rounded-md border border-slate-200 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100">
-                          <Edit size={11} />
-                        </button>
+                        {reason !== 'ended' && (
+                          <button onClick={() => onToggle(rule)} title={rule.active === false ? 'Resume' : 'Pause'} className="rounded-md border border-slate-200 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100">
+                            {rule.active === false ? 'Resume' : 'Pause'}
+                          </button>
+                        )}
+                        {!auto && (
+                          <button onClick={() => onEdit(rule)} title="Edit" className="rounded-md border border-slate-200 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100">
+                            <Edit size={11} />
+                          </button>
+                        )}
                         <button onClick={() => onDelete(rule)} title="Delete" className="rounded-md border border-red-200 px-2 py-1 text-[11px] text-red-600 hover:bg-red-50">
                           <Trash2 size={11} />
                         </button>
