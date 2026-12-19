@@ -494,6 +494,11 @@ service cloud.firestore {
                 || (isAdmin(appId)
                     && (!partnershipActive(appId)
                         || dualSigned(appId, 'invoice_cancel_' + docId))))
+            // A cancelled invoice stays cancelled. Its projects were released
+            // and may be on a new invoice; making it Active again would put it
+            // back in the books and GSTR-1 beside the reissue, with no approval.
+            && (resource.data.get('status', '') != 'Cancelled'
+                || request.resource.data.get('status', '') == 'Cancelled')
           ))
           // ── payments segregation-of-duties guard (round-13 fix) ────────────
           // Owner/Accountant record AND approve payments. A manager may only CREATE

@@ -26,6 +26,8 @@ import {
   getLogisticsLines, sumLogisticsRecord, getDistance, generateSecureToken, isProjectInvoiced, publicLink, getProjectNetTotal, getPackageGstSummary
 } from '../utils/helpers';
 import { gstRateOr } from '../utils/gstRate';
+import { statusChangeBlocker, invoiceForProjectPdf } from '../utils/projectInvoiceLink';
+import { generateClassicInvoicePDF } from '../utils/pdf/taxInvoicePdf';
 import { useSingleFlight } from '../utils/useSingleFlight';
 import {
   buildChallanItems, challanValueError, challanValueUpdate, computeChallanValue, getChallanLimits, getChallanOverride,
@@ -853,9 +855,13 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
       setIsConfirmOrderOpen(true);
       return;
     }
-    // M-1 fix: when demoting from Closed/Completed back to an earlier state,
-    // clear invoice fields so a previously-invoiced project doesn't keep
-    // appearing in GSTR-1 / Accounting sales book.
+    // The books and GSTR-1 are built from the tax invoice, not from the project.
+    // While an active tax invoice lists this project it cannot be un-delivered
+    // or cancelled: clearing the project's invoice number left the invoice in
+    // the books and let the project be invoiced a second time.
+    const invoiceBlocker = statusChangeBlocker(proj, newStatus, taxInvoices);
+    if (invoiceBlocker) return addToast(invoiceBlocker, 'error');
+    // A project only MARKED invoiced (no tax invoice document) is un-marked here.
     const demotionFromInvoiced =
       (fromStatus === 'Closed' || fromStatus === 'Completed') &&
       newStatus !== 'Closed' && newStatus !== 'Completed' &&
@@ -1645,7 +1651,16 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
 
   // Ownership-aware: the impl's internal `if (!canManageProjectInvoices)` guard now
   // also fails for a non-owner manager, so no PDF path leaks another manager's rates.
-  const generateTaxInvoicePDF = () => generateTaxInvoicePDFImpl({ canManageProjectInvoices: canViewProjectFinancials && canManageProjectInvoices, addToast, getOrgSettings, clients, selectedProject, logAction });
+  // One document per invoice number: when a tax invoice is stored for this
+  // project, print THAT (the same generator the Tax Invoices page uses). The
+  // project's own print is only for a project marked invoiced by hand.
+  const generateTaxInvoicePDF = () => {
+    const allowed = canViewProjectFinancials && canManageProjectInvoices;
+    const { invoice, blocked } = invoiceForProjectPdf(selectedProject, taxInvoices);
+    if (allowed && blocked) return addToast(blocked, 'error');
+    if (allowed && invoice) return generateClassicInvoicePDF(invoice, { clients, projects, payments, taxInvoices, getOrgSettings, logAction, addToast });
+    return generateTaxInvoicePDFImpl({ canManageProjectInvoices: allowed, addToast, getOrgSettings, clients, selectedProject, logAction });
+  };
   const generateProformaInvoicePDF = (piData) => generateProformaInvoicePDFImpl(piData, { canManageProjectInvoices: canViewProjectFinancials && canManageProjectInvoices, addToast, getOrgSettings, clients, selectedProject });
 
   const downloadEWayBillJSON = () => downloadEWayBillJSONImpl({ getOrgSettings, clients, selectedProject, items: draftChallanItems(), override: challanValueForm.override, inventory, challanForm });
@@ -4238,11 +4253,10 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
                   grandTotal += i.total || 0;
                 });
                 Object.values(p.logistics_costs || {}).forEach(c => {
-                  const base = c.amount || 0;
-                  const g = base * ((c.gst || 0) / 100);
-                  taxable += base;
-                  gstAmt += g;
-                  grandTotal += base + g;
+                  const s = sumLogisticsRecord(c); // split lines included
+                  taxable += s.amount;
+                  gstAmt += s.gstAmount;
+                  grandTotal += s.total;
                 });
               }
             }

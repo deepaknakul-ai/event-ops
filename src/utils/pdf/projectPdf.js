@@ -3,7 +3,7 @@ import jsPDF from "jspdf";
 import { notify } from '../toast';
 import autoTable from "jspdf-autotable";
 import * as XLSX from "@e965/xlsx";
-import { formatCurrencyPDF, getLogisticsLines, calculateLEDSignalPorts, getProjectGSTBreakdown, getProjectGrandTotal, getPackageGstSummary, getLogHours, getHourlyRateForDate, fmtDate } from "../helpers";
+import { formatCurrencyPDF, getLogisticsLines, sumLogisticsRecord, calculateLEDSignalPorts, getProjectGSTBreakdown, getProjectGrandTotal, getPackageGstSummary, getLogHours, getHourlyRateForDate, fmtDate } from "../helpers";
 import { LOGISTICS_TYPES } from "../constants";
 import { computeChallanValue, getChallanOverride, getConsignee, isReturnable } from "../challan";
 import {
@@ -712,13 +712,19 @@ export const generateQuotationPDF = async (ctx) => {
           tableBody.push([idx + 1, item.item_name + (item.description ? `\n(${item.description})` : ''), item.qty, item.days, formatCurrencyPDF(item.rate), `${item.gst_rate}%`, formatCurrencyPDF(item.total)]);
           grandTotal += item.total || 0;
         });
+        // One row per logistics line. A cost can be split into several lines
+        // ({ lines: [...] }); reading only its old single amount left those
+        // lines off the proforma and under-billed the client.
         LOGISTICS_TYPES.forEach(lt => {
           const cost = snapshotLogistics[lt.id];
-          if (cost && cost.amount > 0) {
-            const ltTotal = cost.amount * (1 + (cost.gst || 0) / 100);
-            tableBody.push([tableBody.length + 1, lt.label, 1, 1, formatCurrencyPDF(cost.amount), `${cost.gst || 0}%`, formatCurrencyPDF(ltTotal)]);
+          if (!cost) return;
+          getLogisticsLines(lt.id, lt.label, cost).forEach(line => {
+            if (!(line.amount > 0)) return;
+            const ltTotal = line.amount * (1 + (line.gst || 0) / 100);
+            const desc = line.description && line.description !== lt.label ? `${lt.label} — ${line.description}` : lt.label;
+            tableBody.push([tableBody.length + 1, desc, 1, 1, formatCurrencyPDF(line.amount), `${line.gst || 0}%`, formatCurrencyPDF(ltTotal)]);
             grandTotal += ltTotal;
-          }
+          });
         });
       }
 
@@ -744,7 +750,7 @@ export const generateQuotationPDF = async (ctx) => {
           ['Grand Total', formatCurrencyPDF(grandTotal)]
         ];
       } else {
-        const subtotal = snapshotItems.reduce((a, i) => a + (i.amount || 0), 0) + LOGISTICS_TYPES.reduce((a, lt) => { const c = snapshotLogistics[lt.id]; return a + (c?.amount || 0); }, 0);
+        const subtotal = snapshotItems.reduce((a, i) => a + (i.amount || 0), 0) + LOGISTICS_TYPES.reduce((a, lt) => a + sumLogisticsRecord(snapshotLogistics[lt.id]).amount, 0);
         const totalGst = grandTotal - subtotal;
         summaryBody = [
           ['Subtotal (excl. GST)', formatCurrencyPDF(subtotal)],

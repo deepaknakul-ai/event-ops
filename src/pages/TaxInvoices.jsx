@@ -5,7 +5,7 @@ import {
   AlertCircle, Download, Receipt, ChevronDown, Zap, XCircle, Eye, CreditCard, FileCheck
 } from 'lucide-react';
 import {
-  collection, addDoc, updateDoc, doc, deleteDoc, setDoc,
+  collection, addDoc, doc, deleteDoc, setDoc,
   getDoc, writeBatch
 } from 'firebase/firestore';
 import { getFunctions, httpsCallable } from 'firebase/functions';
@@ -16,8 +16,9 @@ import { Modal, ConfirmDeleteModal, SendMenu } from '../components/Shared';
 import {
   formatCurrency, formatCurrencyPDF, fmtDate,
   getFYFromDate, getProjectGSTBreakdown, sumLogisticsRecord, getProjectGrandTotal, amountToWordsINR, round2,
-  isProjectInvoiced, getProjectReimbursableTotal
+  isProjectInvoiced, getProjectReimbursableTotal, isActiveTaxInvoice
 } from '../utils/helpers';
+import { invoiceEditBlocker, lockedChanges, buildInvoiceEditPayload, formFromInvoice } from '../utils/invoiceEdit';
 import { GST_STATE_CODES } from '../utils/constants';
 import { generateClassicInvoicePDF, generateGSTFormatInvoicePDF } from '../utils/pdf/taxInvoicePdf';
 import { generateBookInvoiceNumber } from '../utils/accounting';
@@ -327,27 +328,13 @@ const TaxInvoices = ({
   };
 
   const openEdit = (inv) => {
+    // A cancelled invoice is not edited (saving it used to make it Active again).
+    const blocker = invoiceEditBlocker(inv);
+    if (blocker) return addToast(blocker, 'error');
     setEditingId(inv.id);
     setProjectSearch('');
     setClientSearch('');
-    setForm({
-      client_id: inv.client_id || '',
-      project_ids: inv.project_ids || [],
-      invoice_no: inv.invoice_no || '',
-      invoice_date: inv.invoice_date || new Date().toISOString().split('T')[0],
-      due_date: inv.due_date || '',
-      remarks: inv.remarks || '',
-      final_amount: inv.final_amount != null ? String(inv.final_amount) : '',
-      include_reimbursables: !!inv.reimbursables_included,
-      sale_mode: inv.sale_mode || 'Credit',
-      sale_company_id: inv.sale_company_id || 'primary',
-      sale_company_name: inv.sale_company_name || '',
-      sale_company_gstin: inv.sale_company_gstin || '',
-      sale_company_address: inv.sale_company_address || '',
-      po_number: inv.po_number || '', po_date: inv.po_date || '',
-      transport_name: inv.transport_name || '', vehicle_number: inv.vehicle_number || '',
-      delivery_date: inv.delivery_date || '', delivery_location: inv.delivery_location || '',
-    });
+    setForm(formFromInvoice(inv, new Date().toISOString().split('T')[0]));
     setModalOpen(true);
   };
 
@@ -369,8 +356,45 @@ const TaxInvoices = ({
     });
   };
 
+  // ── save an edit ─────────────────────────────────────────────────────────
+  // An issued invoice keeps its money as issued (see utils/invoiceEdit.js): an
+  // edit writes only the details around it, and never the status.
+  const saveInvoiceEdit = async () => {
+    if (!can(role, 'tax_invoices', 'edit')) return addToast('Access denied.', 'error');
+    const stored = taxInvoices.find(i => i.id === editingId);
+    const blocker = invoiceEditBlocker(stored);
+    if (blocker) return addToast(blocker, 'error');
+    const isAdmin = role === 'admin';
+    const locked = lockedChanges(form, stored, { isAdmin });
+    if (locked.length) return addToast(`An issued invoice keeps ${locked.join(', ')} as issued. To change that, cancel this invoice and issue a new one.`, 'error');
+    if (!form.invoice_date) return addToast('Invoice date is required.', 'error');
+    const dateChanged = form.invoice_date !== stored.invoice_date;
+    if (dateChanged && lastInvoiceDate && form.invoice_date < lastInvoiceDate)
+      return addToast(`Invoice date cannot be before last invoice date: ${fmtDate(lastInvoiceDate)}`, 'error');
+    // Both the date it has and the date it is getting must be in an open year.
+    if (!assertFYNotLocked(stored.invoice_date, lockedFYs)) return;
+    if (dateChanged && !assertFYNotLocked(form.invoice_date, lockedFYs)) return;
+
+    setSaving(true);
+    try {
+      const { data, projectStamp, projectIds } = buildInvoiceEditPayload({ form, stored, isAdmin, now: new Date().toISOString(), projects });
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'artifacts', appId, 'public', 'data', 'tax_invoices', editingId), data);
+      for (const pid of projectIds) batch.update(doc(db, 'artifacts', appId, 'public', 'data', 'projects', pid), projectStamp);
+      await batch.commit();
+      logAction('tax_invoices', 'update', editingId, data, `Updated ${stored.invoice_no}`);
+      setModalOpen(false);
+      addToast('Tax invoice updated', 'success');
+    } catch (err) {
+      console.error(err);
+      addToast('Could not save the invoice: ' + (err?.message || 'error'), 'error');
+    }
+    setSaving(false);
+  };
+
   // ── save ──────────────────────────────────────────────────────────────────
   const handleSave = async () => {
+    if (editingId) return saveInvoiceEdit();
     if (!can(role, 'tax_invoices', 'create')) return addToast('Access denied.', 'error');
     if (!form.client_id) return addToast('Select a client.', 'error');
     if (form.project_ids.length === 0) return addToast('Select at least one project.', 'error');
@@ -380,12 +404,6 @@ const TaxInvoices = ({
       return addToast(`Invoice date cannot be before last invoice date: ${fmtDate(lastInvoiceDate)}`, 'error');
     // C-2 fix: enforce FY lock here too — was previously only in Finance.jsx.
     if (!assertFYNotLocked(form.invoice_date, lockedFYs)) return;
-    // H-2 fix: prevent silent edit of an issued invoice in a locked FY by also
-    // checking the original invoice_date when editing.
-    if (editingId) {
-      const prev = taxInvoices.find(i => i.id === editingId);
-      if (prev?.invoice_date && !assertFYNotLocked(prev.invoice_date, lockedFYs)) return;
-    }
 
     setSaving(true);
     try {
@@ -541,27 +559,20 @@ const TaxInvoices = ({
         transport_name: form.transport_name || '', vehicle_number: form.vehicle_number || '',
         delivery_date: form.delivery_date || '', delivery_location: form.delivery_location || '',
         invoice_type: type,
-        // C-5 fix: explicit lifecycle status; existing rows treated as 'Active'
-        // by accounting filter when missing.
-        status: form.status || 'Active',
+        // C-5 fix: explicit lifecycle status. Only a NEW invoice is written here
+        // (edits go through saveInvoiceEdit and never touch the status).
+        status: 'Active',
         // H-12 snapshots
         org_snapshot: orgSnapshot,
         bill_to_snapshot: billToSnapshot,
         updated_at: new Date().toISOString(),
       };
 
-      let invoiceId;
-      if (editingId) {
-        await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'tax_invoices', editingId), invoiceData);
-        invoiceId = editingId;
-        logAction('tax_invoices', 'update', editingId, invoiceData, `Updated ${form.invoice_no}`);
-      } else {
-        invoiceData.created_at = new Date().toISOString();
-        invoiceData.created_by = user?.uid || '';
-        const ref = await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'tax_invoices'), invoiceData);
-        invoiceId = ref.id;
-        logAction('tax_invoices', 'create', invoiceId, invoiceData, `Created ${form.invoice_no}`);
-      }
+      invoiceData.created_at = new Date().toISOString();
+      invoiceData.created_by = user?.uid || '';
+      const ref = await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'tax_invoices'), invoiceData);
+      const invoiceId = ref.id;
+      logAction('tax_invoices', 'create', invoiceId, invoiceData, `Created ${form.invoice_no}`);
 
       const batch = writeBatch(db);
       for (const pid of form.project_ids) {
@@ -574,16 +585,6 @@ const TaxInvoices = ({
           invoice_label: type,
           invoice_remarks: form.remarks,
         });
-      }
-      // If editing: clear projects that were removed from this invoice
-      if (editingId) {
-        const prev = taxInvoices.find(i => i.id === editingId);
-        for (const pid of (prev?.project_ids || []).filter(id => !form.project_ids.includes(id))) {
-          batch.update(doc(db, 'artifacts', appId, 'public', 'data', 'projects', pid), {
-            tax_invoice_id: '', invoice_status: 'Not Invoiced',
-            invoice_no: '', invoice_date: '', invoice_due_date: '', invoice_label: '', invoice_remarks: '',
-          });
-        }
       }
       await batch.commit();
       setModalOpen(false);
@@ -941,7 +942,7 @@ const TaxInvoices = ({
                         {can(role, 'tax_invoices', 'edit') && (
                           <button onClick={() => handleGenerateIRN(inv)} title="Generate e-invoice IRN" className="p-1.5 rounded hover:bg-purple-50 text-purple-600 transition"><FileCheck size={14} /></button>
                         )}
-                        {can(role, 'tax_invoices', 'edit') && (
+                        {can(role, 'tax_invoices', 'edit') && isActiveTaxInvoice(inv.status) && (
                           <button onClick={() => openEdit(inv)} title="Edit" className="p-1.5 rounded hover:bg-indigo-50 text-indigo-600 transition"><Edit size={14} /></button>
                         )}
                         {can(role, 'tax_invoices', 'delete') && (
@@ -967,6 +968,11 @@ const TaxInvoices = ({
         title={editingId ? `Edit Invoice — ${form.invoice_no}` : 'Create Tax Invoice'}
       >
         <div className="space-y-4">
+          {editingId && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+              This invoice is issued. Its client, projects, amount and GST stay as issued. You can change the due date, remarks, sale mode and the PO / transport details{role === 'admin' ? ', and the invoice date' : ''}. To change the amount or the projects, cancel this invoice and issue a new one.
+            </div>
+          )}
           {/* Step 1: Client */}
           <div>
             <label className="text-xs font-bold text-slate-700 block mb-1">Client <span className="text-red-500">*</span></label>
@@ -1026,11 +1032,13 @@ const TaxInvoices = ({
                   Select Projects <span className="text-red-500">*</span>
                   <span className="text-slate-400 font-normal ml-1">({form.project_ids.length} selected)</span>
                 </label>
+                {!editingId && (
                 <div className="flex gap-2">
                   <button onClick={() => setForm(f => ({ ...f, project_ids: clientProjects.map(p => p.id) }))} className="text-xs text-indigo-600 hover:underline">All</button>
                   <span className="text-slate-300">|</span>
                   <button onClick={() => setForm(f => ({ ...f, project_ids: [] }))} className="text-xs text-slate-500 hover:underline">Clear</button>
                 </div>
+                )}
               </div>
               <div className="relative mb-1">
                 <Search size={12} className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-400" />
@@ -1050,7 +1058,7 @@ const TaxInvoices = ({
                   const alreadyLinked = p.tax_invoice_id && p.tax_invoice_id !== editingId;
                   return (
                     <label key={p.id} className={`flex items-center gap-3 px-3 py-2 cursor-pointer hover:bg-white transition ${checked ? 'bg-emerald-50' : ''} ${alreadyLinked ? 'opacity-60' : ''}`}>
-                      <input type="checkbox" className="accent-emerald-600 w-4 h-4 shrink-0" checked={checked} onChange={() => toggleProject(p.id)} />
+                      <input type="checkbox" className="accent-emerald-600 w-4 h-4 shrink-0" checked={checked} disabled={!!editingId} onChange={() => toggleProject(p.id)} />
                       <div className="flex-1 min-w-0">
                         <div className="text-sm font-semibold text-slate-800 truncate">{p.project_name}</div>
                         <div className="text-[10px] text-slate-500">{fmtDate(p.start_date)} → {fmtDate(p.end_date)}</div>
@@ -1110,10 +1118,11 @@ const TaxInvoices = ({
                   className="flex-1 rounded-lg border border-slate-300 p-2 text-sm text-black font-mono"
                   placeholder="e.g. 0001/25-26"
                   value={form.invoice_no}
+                  disabled={!!editingId}
                   onChange={e => setForm(f => ({ ...f, invoice_no: e.target.value }))}
                 />
                 <button
-                  disabled={invGenLoading}
+                  disabled={invGenLoading || !!editingId}
                   onClick={async () => {
                     try {
                       setInvGenLoading(true);
@@ -1136,8 +1145,9 @@ const TaxInvoices = ({
               <input
                 type="date"
                 min={lastInvoiceDate || undefined}
-                className="w-full rounded-lg border border-slate-300 p-2 text-sm text-black"
+                className="w-full rounded-lg border border-slate-300 p-2 text-sm text-black disabled:bg-slate-100"
                 value={form.invoice_date}
+                disabled={!!editingId && role !== 'admin'}
                 onChange={e => {
                   const d = e.target.value;
                   setForm(f => ({ ...f, invoice_date: d, due_date: computeDueDate(d, f.client_id) }));
@@ -1184,6 +1194,7 @@ const TaxInvoices = ({
                     type="checkbox"
                     className="mt-0.5 h-4 w-4 rounded border-slate-300 text-teal-600 focus:ring-teal-200"
                     checked={!!form.include_reimbursables}
+                    disabled={!!editingId}
                     onChange={e => setForm(f => ({ ...f, include_reimbursables: e.target.checked }))}
                   />
                   <span className="text-sm">
@@ -1214,6 +1225,7 @@ const TaxInvoices = ({
                 className="w-full rounded-lg border border-slate-300 p-2 text-sm text-black"
                 placeholder={invoiceComputedTotal ? String(Math.round(invoiceComputedTotal * 100) / 100) : '0.00'}
                 value={form.final_amount}
+                disabled={!!editingId}
                 onChange={e => setForm(f => ({ ...f, final_amount: e.target.value }))}
               />
               <p className="text-[10px] text-slate-400 mt-0.5">Override only if agreed amount differs from calculated total</p>

@@ -634,6 +634,28 @@ describe.skipIf(!HAS_EMULATOR)('firestore.rules — role isolation', () => {
     });
   });
 
+  describe('tax_invoices — a cancelled invoice stays cancelled', () => {
+    // Saving the edit form used to write status 'Active' over a cancelled
+    // invoice, bringing it back into the books and GSTR-1 with no approval.
+    beforeEach(async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await setDoc(doc(ctx.firestore(), path('tax_invoices', 'ti_cancelled')), { client_id: 'cA', final_amount: 5000, invoice_no: 'TI-9', status: 'Cancelled', cancel_reason: 'wrong amount' });
+      });
+    });
+    test('admin CANNOT make a cancelled invoice Active again', async () => {
+      await assertFails(updateDoc(doc(asUser('admin1'), path('tax_invoices', 'ti_cancelled')), { status: 'Active' }));
+    });
+    test('accountant CANNOT make a cancelled invoice Active again', async () => {
+      await assertFails(updateDoc(doc(asUser('acct1'), path('tax_invoices', 'ti_cancelled')), { status: 'Active', remarks: 'fixed' }));
+    });
+    test('a cancelled invoice can still take a note that leaves its status alone', async () => {
+      await assertSucceeds(updateDoc(doc(asUser('admin1'), path('tax_invoices', 'ti_cancelled')), { remarks: 'reissued as TI-10' }));
+    });
+    test('an active invoice can still be updated', async () => {
+      await assertSucceeds(updateDoc(doc(asUser('acct1'), path('tax_invoices', 'ti1')), { remarks: 'thanks', status: 'Active' }));
+    });
+  });
+
   describe('users/{uid} mirror — no privilege escalation (verification fix)', () => {
     test('tech CANNOT self-create mirror as admin via a forged employee_id', async () => {
       await assertFails(setDoc(doc(asUser('tech1'), path('users', 'tech1')), { role: 'admin', employee_id: 'admin1' }));

@@ -86,29 +86,75 @@ export function extractSplitLines(text) {
  * @param {string} text
  * @returns {{gross:number, tds:number, net:number}|null}
  */
+// A TDS RATE in the sentence ("tds 2%", "TDS @ 10%", "less 2% TDS"). A number
+// followed by % is a rate, never rupees: "tds 2%" on 1,00,000 is 2,000, not 2.
+// Returns { rate, rest } with every "N%" removed from the text, or null.
+const TDS_AMOUNT_RE = /\d[\d.,]*(?:\s*(?:lakh|lac|l|crore|cr|k)\b)?/gi;
+// (A unit like "l" or "k" must end the word: "1,00,000 less" is not 1,00,000 lakh.)
+// "paid 98000 after deducting TDS" / "net of TDS": the figure is what was PAID.
+const NET_WORDING_RE = /\bafter\s+deduct\w*|\bnet\s+of\b|\bnet\s+(?:paid|payment|amount)\b/i;
+function takeTDSRate(clean) {
+  const m = clean.match(/tds[^0-9%]{0,14}?(\d+(?:\.\d+)?)\s*%/i)
+        || clean.match(/(\d+(?:\.\d+)?)\s*%\s*(?:as\s+|of\s+)?tds/i);
+  if (!m) return null;
+  return { rate: Number(m[1]), rest: clean.replace(/\d+(?:\.\d+)?\s*%/g, ' ') };
+}
+const validTDSRate = (rate) => rate > 0 && rate <= 30;
+function tdsAmountNear(clean) {
+  const m = clean.match(/tds[^0-9]{0,14}?(\d[\d.,]*(?:\s*(?:lakh|lac|l|crore|cr|k)\b)?)/i)
+        || clean.match(/(\d[\d.,]*(?:\s*(?:lakh|lac|l|crore|cr|k)\b)?)\s*(?:as\s+)?tds/i);
+  return m ? round2(extractAmount(m[1])) : 0;
+}
+function amountsIn(clean) {
+  const nums = [];
+  const re = new RegExp(TDS_AMOUNT_RE.source, 'gi');
+  let mm;
+  while ((mm = re.exec(clean))) {
+    const v = extractAmount(mm[0]);
+    if (v > 0) nums.push(round2(v));
+  }
+  return nums;
+}
+const without = (nums, value) => {
+  const i = nums.indexOf(value);
+  return i >= 0 ? nums.slice(0, i).concat(nums.slice(i + 1)) : nums.slice();
+};
+
 export function extractTDSBreakdown(text) {
   if (!text || !/\btds\b/i.test(text)) return null;
   // Strip section references (194C, 194, 192, 195, 206AA…) before scanning numbers.
   const clean = text.replace(/\b(?:u\/s\s*)?(?:section\s*)?19[0-9][a-z]{0,3}\b/gi, ' ');
+  const netWording = NET_WORDING_RE.test(clean);
+
+  const pct = takeTDSRate(clean);
+  if (pct) {
+    if (!validTDSRate(pct.rate)) return null;
+    const stated = tdsAmountNear(pct.rest);           // "less 2% TDS 2000" also states the amount
+    const others = stated > 0 ? without(amountsIn(pct.rest), stated) : amountsIn(pct.rest);
+    if (!others.length) return null;
+    const base = Math.max(...others);
+    // One figure with net wording is the amount PAID: gross it up by the rate.
+    const paidIsNet = netWording && others.length === 1;
+    const gross = paidIsNet ? round2(base / (1 - pct.rate / 100)) : base;
+    const computed = paidIsNet ? round2(gross - base) : round2(gross * pct.rate / 100);
+    const tds = stated > 0 && Math.abs(stated - computed) <= Math.max(1, computed * 0.01) ? stated : computed;
+    if (tds <= 0 || gross <= tds) return null;
+    return { gross: round2(gross), tds, net: round2(gross - tds), rate: pct.rate };
+  }
 
   // Amount adjacent to the word "tds".
-  let tds = 0;
-  let m = clean.match(/tds[^0-9]{0,14}?(\d[\d.,]*\s*(?:lakh|lac|l|crore|cr|k)?)/i)
-       || clean.match(/(\d[\d.,]*\s*(?:lakh|lac|l|crore|cr|k)?)\s*(?:as\s+)?tds/i);
-  if (m) tds = extractAmount(m[1]);
+  const tds = tdsAmountNear(clean);
   if (tds <= 0) return null;
 
   // All monetary amounts in the sentence.
-  const nums = [];
-  const re = /\d[\d.,]*\s*(?:lakh|lac|l|crore|cr|k)?/gi;
-  let mm;
-  while ((mm = re.exec(clean))) {
-    const v = extractAmount(mm[0]);
-    if (v > 0) nums.push(v);
-  }
+  const nums = amountsIn(clean);
   if (nums.length < 2) return null;
 
-  const gross = Math.max(...nums);
+  // "paid 98000 after deducting TDS 2000": two figures and net wording, so the
+  // larger one is what was paid and the gross is the two together. Otherwise
+  // the largest figure is the gross (e.g. "paid X 50000, TDS 5000 deducted").
+  const largest = Math.max(...nums);
+  const gross = netWording && nums.length === 2 ? round2(largest + tds) : largest;
   if (gross <= tds) return null;
   return { gross: round2(gross), tds: round2(tds), net: round2(gross - tds) };
 }
@@ -124,21 +170,31 @@ export function extractTDSBreakdown(text) {
 export function extractClientTDSReceipt(text) {
   if (!text || !/\btds\b/i.test(text)) return null;
   if (!/\b(received|recd|got|credited|paid\s+(?:us|me|to\s+us|our)|net\s+of\s+tds|after\s+deduct)/i.test(text)) return null;
-  const clean = text.replace(/\b(?:u\/s\s*)?(?:section\s*)?19[0-9][a-z]{0,3}\b/gi, ' ');
+  const raw = text.replace(/\b(?:u\/s\s*)?(?:section\s*)?19[0-9][a-z]{0,3}\b/gi, ' ');
 
-  let tds = 0;
-  const m = clean.match(/tds[^0-9]{0,14}?(\d[\d.,]*\s*(?:lakh|lac|l|crore|cr|k)?)/i)
-        || clean.match(/(\d[\d.,]*\s*(?:lakh|lac|l|crore|cr|k)?)\s*(?:as\s+)?tds/i);
-  if (m) tds = round2(extractAmount(m[1]));
+  // A rate ("after deducting 2% TDS"): what we received is the net, so the
+  // gross is net / (1 - rate) and the TDS is the difference.
+  const pct = takeTDSRate(raw);
+  if (pct) {
+    if (!validTDSRate(pct.rate)) return null;
+    const stated = tdsAmountNear(pct.rest);
+    const others = stated > 0 ? without(amountsIn(pct.rest), stated) : amountsIn(pct.rest);
+    if (!others.length) return null;
+    const hi = Math.max(...others); const lo = Math.min(...others);
+    const bothGiven = others.length >= 2 && Math.abs(hi * (1 - pct.rate / 100) - lo) <= 1;
+    const netAmt = bothGiven ? lo : hi;
+    const grossAmt = bothGiven ? hi : round2(netAmt / (1 - pct.rate / 100));
+    const computed = round2(grossAmt - netAmt);
+    const tdsAmt = stated > 0 && Math.abs(stated - computed) <= Math.max(1, computed * 0.01) ? stated : computed;
+    if (netAmt <= 0 || tdsAmt <= 0) return null;
+    return { net: round2(netAmt), tds: tdsAmt, gross: round2(netAmt + tdsAmt), rate: pct.rate };
+  }
+  const clean = raw;
+
+  const tds = tdsAmountNear(clean);
   if (tds <= 0) return null;
 
-  const nums = [];
-  const re = /\d[\d.,]*\s*(?:lakh|lac|l|crore|cr|k)?/gi;
-  let mm;
-  while ((mm = re.exec(clean))) {
-    const v = extractAmount(mm[0]);
-    if (v > 0) nums.push(round2(v));
-  }
+  const nums = amountsIn(clean);
   // Drop one occurrence of the TDS figure; what's left is the net (and maybe a stated gross).
   const idx = nums.indexOf(tds);
   const rest = idx >= 0 ? nums.slice(0, idx).concat(nums.slice(idx + 1)) : nums.slice();
