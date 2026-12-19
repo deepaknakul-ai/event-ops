@@ -325,6 +325,7 @@ const AdminTools = ({ db, appId, logAction, role }) => {
   // Identity/bootstrap collections restore first so logins and role checks
   // work even if a later collection fails mid-restore.
   const RESTORE_FIRST = ['employees', 'users', 'userRoles', 'settings'];
+  const RESTORE_LAST = ['project_financials'];
 
   const handleRestore = async (e) => {
     const file = e.target.files[0];
@@ -360,12 +361,22 @@ const AdminTools = ({ db, appId, logAction, role }) => {
 
     setRestoreStatus('loading');
     const restoreCall = httpsCallable(getFunctions(), 'adminRestoreData');
+    // project_financials goes LAST, after projects: rewriting a project updates its
+    // money copy, so the copy from the backup must be the final word.
     const ordered = [
       ...RESTORE_FIRST.filter((c) => c in norm.collections),
-      ...colNames.filter((c) => !RESTORE_FIRST.includes(c)).sort(),
+      ...colNames.filter((c) => !RESTORE_FIRST.includes(c) && !RESTORE_LAST.includes(c)).sort(),
+      ...RESTORE_LAST.filter((c) => c in norm.collections),
     ];
     const report = [];
     let firstCall = true; // first server call re-registers the tenant in meta/active_apps
+    // Tell the server a restore is running, so wiping the projects does not delete
+    // their prices (project_financials) along the way.
+    try { await restoreCall({ appId, restore: 'begin' }); } catch (error) {
+      setRestoreStatus('error');
+      setRestoreError(`Could not start the restore: ${error.message || 'failed'}. Nothing was changed.`);
+      return;
+    }
     for (let i = 0; i < ordered.length; i++) {
       const col = ordered[i];
       const rows = norm.collections[col];
@@ -389,6 +400,7 @@ const AdminTools = ({ db, appId, logAction, role }) => {
         report.push({ col, ok: false, error: error.message || 'failed' });
       }
     }
+    try { await restoreCall({ appId, restore: 'end' }); } catch (error) { console.error('Could not clear the restore mark (it expires by itself):', error); }
     const failed = report.filter((r) => !r.ok);
     setRestoreReport(report);
     setRestoreProgress('');

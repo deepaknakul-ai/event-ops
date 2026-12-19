@@ -33,6 +33,7 @@ import { Modal, ConfirmDeleteModal, SendMenu } from '../components/Shared';
 import ProjectRemarks from '../components/ProjectRemarks';
 import LocationPicker from '../components/LocationPicker';
 import ChallanValuePanel from '../components/ChallanValuePanel';
+import { buildProjectEditPayload, buildItemEdit } from '../utils/projectEdit';
 import { can } from '../utils/permissions';
 import { useEmployeeLocations, isLocationLive } from '../utils/useEmployeeLocations';
 import { drawColumn } from '../utils/pdf/layout';
@@ -123,6 +124,7 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
   };
   const [isEditItemModalOpen, setIsEditItemModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState(null);
+  const [editBaseline, setEditBaseline] = useState(null);
   
   // Challan State
   const [isChallanModalOpen, setIsChallanModalOpen] = useState(false);
@@ -731,7 +733,7 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
 
   const openEdit = (proj) => {
     setEditingId(proj.id);
-    setNewProj({ 
+    const form = { 
       project_name: proj.project_name, client_id: proj.client_id, 
       start_date: proj.start_date, end_date: proj.end_date, setup_date: proj.setup_date || '',
       venue: proj.venue, site_lat: proj.site_lat ?? null, site_lng: proj.site_lng ?? null, status: proj.status,
@@ -744,7 +746,9 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
       party_company_name: proj.party_company_name || (clients.find(c => c.id === proj.client_id)?.name || ''),
       party_company_gstin: proj.party_company_gstin || (clients.find(c => c.id === proj.client_id)?.gstin || ''),
       party_company_address: proj.party_company_address || (clients.find(c => c.id === proj.client_id)?.address || '')
-    });
+    };
+    setNewProj(form);
+    setEditBaseline(form); // what the form held when opened: an edit saves only what changed
     setClientSearchQuery(clients.find(c => c.id === proj.client_id)?.name || '');
     setIsCreateOpen(true);
   };
@@ -801,8 +805,16 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
     } catch (_) { /* non-fatal */ }
 
     if (editingId) {
-      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'projects', editingId), data);
-      logAction('projects', 'update', editingId, data, newProj.project_name);
+      // Save only what this form edits. The form is filled from what THIS user can
+      // see, which for a manager who does not own the project has no prices and no
+      // client record; writing it all back blanked the real values.
+      const editing = projects.find(p => p.id === editingId);
+      const changes = {
+        ...buildProjectEditPayload({ form: newProj, baseline: editBaseline, client: selectedClient, company: selectedCompany, canSeeMoney: projectFinanceVisible(editing), orgGstin }),
+        updated_at: serverTimestamp(),
+      };
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'projects', editingId), changes);
+      logAction('projects', 'update', editingId, changes, newProj.project_name);
       addToast("Project updated successfully", 'success');
     } else {
       const docRef = await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'projects'), { ...data, created_by: user.uid, created_at: serverTimestamp() });
@@ -1802,19 +1814,10 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
 
   const handleUpdateItemAllocation = async (updatedItem) => {
     if (!can(role, 'projects', 'allocation')) return addToast('Access denied: insufficient permissions.', 'error');
-    const qty = parseInt(updatedItem.qty) || 0;
-    const rate = parseFloat(updatedItem.rate) || 0;
-    const days = parseInt(updatedItem.days) || 0;
-    const gst_rate = parseFloat(updatedItem.gst_rate) || 0;
-    if (qty <= 0) return addToast('Quantity must be greater than zero.', 'error');
-    if (rate < 0 || days <= 0 || gst_rate < 0) return addToast('Invalid rate, days or GST rate.', 'error');
-
-    // M-8 fix: round each leg, derive total from amount+gst_amount (consistent with PDF).
-    const amount = round2(qty * rate * days);
-    const gst_amount = round2(amount * (gst_rate / 100));
-    const total = round2(amount + gst_amount);
-
-    const finalItem = { ...updatedItem, qty, rate, days, gst_rate, amount, gst_amount, total };
+    // Without price access the item is saved with no price fields; the server
+    // re-prices it at the stored rate (see functions/project-financials.cjs).
+    const { item: finalItem, error } = buildItemEdit(updatedItem, canViewProjectFinancials);
+    if (error) return addToast(error, 'error');
 
     const newItems = selectedProject.items.map(item => {
       if (item.id === finalItem.id) {
@@ -3131,6 +3134,7 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
 
         <EditItemAllocationModal
           isOpen={isEditItemModalOpen}
+          showRate={canViewProjectFinancials}
           onClose={() => setIsEditItemModalOpen(false)}
           item={editingItem}
           onSave={handleUpdateItemAllocation}
@@ -4074,7 +4078,8 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
             <LocationPicker lat={newProj.site_lat} lng={newProj.site_lng} onChange={({ lat, lng }) => setNewProj(prev => ({ ...prev, site_lat: lat, site_lng: lng }))} />
           </div>
 
-          {/* Package Cost Section */}
+          {/* Package Cost Section: only for someone who can see this project's prices */}
+          {(!editingId || projectFinanceVisible(projects.find(p => p.id === editingId))) && (
           <div className="border-t pt-3 mt-3">
             <div className="bg-blue-50 border border-blue-200 rounded p-3 mb-3">
               <p className="text-xs text-blue-700"><strong>Package Cost:</strong> If specified, this will be the final revenue for P&L and client invoicing, superseding item allocations and logistics costs.</p>
@@ -4097,6 +4102,7 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
               </div>
             )}
           </div>
+          )}
           
           <div className="flex gap-2 mt-4">
             <button onClick={() => setIsCreateOpen(false)} className="flex-1 rounded border border-slate-300 py-2 text-slate-600 hover:bg-slate-50 font-medium">Cancel</button>
@@ -4269,7 +4275,7 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
   );
 };
 
-const EditItemAllocationModal = ({ isOpen, onClose, item, onSave }) => {
+const EditItemAllocationModal = ({ isOpen, onClose, item, onSave, showRate = true }) => {
   const [formData, setFormData] = useState(item || {});
 
   useEffect(() => {
@@ -4290,15 +4296,19 @@ const EditItemAllocationModal = ({ isOpen, onClose, item, onSave }) => {
             onChange={(e) => setFormData({ ...formData, qty: e.target.value })}
           />
         </div>
-        <div>
-          <label className="text-xs font-bold text-slate-700">Rate</label>
-          <input
-            type="number"
-            className="w-full rounded border p-1 text-black bg-slate-50 border-slate-200"
-            value={formData?.rate || ''}
-            onChange={(e) => setFormData({ ...formData, rate: e.target.value })}
-          />
-        </div>
+        {showRate ? (
+          <div>
+            <label className="text-xs font-bold text-slate-700">Rate</label>
+            <input
+              type="number"
+              className="w-full rounded border p-1 text-black bg-slate-50 border-slate-200"
+              value={formData?.rate || ''}
+              onChange={(e) => setFormData({ ...formData, rate: e.target.value })}
+            />
+          </div>
+        ) : (
+          <p className="text-xs text-slate-500">The price of this item stays as it is. Only the project owner or accounts can change it.</p>
+        )}
         <div>
           <label className="text-xs font-bold text-slate-700">Days</label>
           <input

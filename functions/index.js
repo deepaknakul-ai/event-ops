@@ -2637,93 +2637,69 @@ exports.scrubEmployeeEmbeddedPay = onCall(
 // — base still carries money (no leak closed yet, zero app change). Slice 3b: scrub
 // base + owner-scoped loader merge. The sibling carries client_owner_id/created_by so
 // its rule can owner-scope managers to their own projects.
-const PROJECT_FINANCIAL_FIELDS = ['package_cost', 'package_cost_gst', 'logistics_costs',
-  'vendor_allocations', 'purchase_orders', 'reimbursable_expenses', 'proforma_invoices', 'challan_values',
-  'total_value', 'total', 'grand_total', 'margin', 'advance_committed', 'direct_expense_total'];
-// Base-strip lists. direct_expense_total is intentionally NOT stripped: coordinators
-// (who cannot read project_financials) need it on the base doc for their own referral-
-// commission calc, and it is a single derived aggregate, not pricing.
-const PROJECT_MONEY_SCALARS_STRIP = ['package_cost', 'package_cost_gst', 'logistics_costs',
-  'vendor_allocations', 'purchase_orders', 'reimbursable_expenses', 'proforma_invoices', 'challan_values',
-  'total_value', 'total', 'grand_total', 'margin', 'advance_committed'];
-const ITEM_MONEY_FIELDS = ['rate', 'amount', 'gst_rate', 'gst_amount', 'total'];
+// The rules live in project-financials.cjs (unit-tested). Besides mirroring prices
+// written on the base doc, the trigger keeps the sibling's items in step with the
+// base doc's items by id, so a removal or quantity change made by someone who cannot
+// see prices reaches the money copy too.
+const {
+  DELETE_FIELD, projectHasEmbeddedMoney, itemsChanged, planProjectMirror, buildProjectFin,
+} = require('./project-financials.cjs');
 
-const itemsHaveMoney = (data) => Array.isArray(data.items)
-  && data.items.some((it) => it && ITEM_MONEY_FIELDS.some((f) => it[f] !== undefined));
-
-// Sibling projection. items[] are mirrored ONLY when they still carry money — on a
-// PARTIAL money write (e.g. package_cost only) the base items may already be stripped,
-// and mirroring them would overwrite the sibling's full items with a stripped copy.
-// Scalars use merge-if-present, so already-stripped (undefined) scalars are left as-is.
-// prevFin (the sibling's current data) enables per-item money backfill: a client that
-// appends ONE new money-carrying item onto the scrubbed base array (arrayUnion) sends
-// its OLDER elements stripped — mirroring that verbatim would zero their rates in the
-// sibling forever. Items without money get their money restored from the sibling by id.
-function buildProjectFin(data, prevFin = null) {
-  const fin = { client_owner_id: data.client_owner_id || '', created_by: data.created_by || '' };
-  for (const k of PROJECT_FINANCIAL_FIELDS) { if (data[k] !== undefined) fin[k] = data[k]; }
-  if (itemsHaveMoney(data)) {
-    const prevItems = (prevFin && Array.isArray(prevFin.items)) ? prevFin.items : [];
-    const prevById = new Map(prevItems.filter((it) => it && it.id !== undefined).map((it) => [it.id, it]));
-    fin.items = data.items.map((it) => {
-      if (!it || typeof it !== 'object') return it;
-      if (ITEM_MONEY_FIELDS.some((f) => it[f] !== undefined)) return it; // fresh money wins
-      const prev = prevById.get(it.id);
-      if (!prev) return it;
-      const restored = { ...it };
-      for (const f of ITEM_MONEY_FIELDS) { if (prev[f] !== undefined) restored[f] = prev[f]; }
-      return restored;
-    });
-  }
-  return fin;
-}
-
-function stripItemMoney(it) {
-  if (!it || typeof it !== 'object') return it;
-  const clean = {};
-  for (const k of Object.keys(it)) { if (!ITEM_MONEY_FIELDS.includes(k)) clean[k] = it[k]; }
-  return clean;
-}
-
-// True if the BASE doc still carries embedded money (excludes direct_expense_total).
-// The trigger's own strip write re-fires it; by then this is false → skip (no loop/wipe).
-function projectHasEmbeddedMoney(data) {
-  return PROJECT_MONEY_SCALARS_STRIP.some((k) => data[k] !== undefined) || itemsHaveMoney(data);
-}
-
-// Delete the base doc's money: scalar money fields + per-element items[] money (keeps
-// item_id/name/qty/days). items only rewritten when they still carry money. null = noop.
+// Base-doc update that deletes its embedded money. null = nothing to strip.
 function buildProjectStrip(data) {
-  const strip = {};
-  for (const k of PROJECT_MONEY_SCALARS_STRIP) { if (data[k] !== undefined) strip[k] = admin.firestore.FieldValue.delete(); }
-  if (itemsHaveMoney(data)) strip.items = data.items.map(stripItemMoney);
-  return Object.keys(strip).length ? strip : null;
+  const { strip } = planProjectMirror(data, null);
+  if (!strip) return null;
+  for (const k of Object.keys(strip)) { if (strip[k] === DELETE_FIELD) strip[k] = admin.firestore.FieldValue.delete(); }
+  return strip;
+}
+
+// While an admin restore runs, project docs are wiped and rewritten. Their delete
+// events must not remove the money copy (see adminRestoreData).
+const restoreMarkerRef = (appId) => db.doc(`meta/restore_${appId}`);
+async function restoreInProgress(appId) {
+  const snap = await restoreMarkerRef(appId).get().catch(() => null);
+  return !!(snap && snap.exists && Number(snap.data().until) > Date.now());
 }
 
 exports.onProjectWritten = onDocumentWritten(
   { region: 'us-central1', memory: '256MiB', timeoutSeconds: 120, document: 'artifacts/{appId}/public/data/projects/{pid}' },
   async (event) => {
     const { appId, pid } = event.params;
+    const before = event.data && event.data.before && event.data.before.exists ? event.data.before.data() : null;
     const after = event.data && event.data.after && event.data.after.exists ? event.data.after.data() : null;
+    const projRef = db.doc(`artifacts/${appId}/public/data/projects/${pid}`);
     const finRef = db.doc(`artifacts/${appId}/public/data/project_financials/${pid}`);
     if (!after) {
-      const snap = await finRef.get().catch(() => null);
-      if (snap && snap.exists) { await finRef.delete().catch(() => {}); logger.info(`onProjectWritten: project ${pid} deleted — financials removed`); }
+      // Deleted. Events can arrive late, so look at the project as it is NOW: if it
+      // is back (a restore rewrote it) its money copy must stay.
+      if (await restoreInProgress(appId)) return;
+      const removed = await db.runTransaction(async (tx) => {
+        const [proj, fin] = [await tx.get(projRef), await tx.get(finRef)];
+        if (proj.exists || !fin.exists) return false;
+        tx.delete(finRef);
+        return true;
+      });
+      if (removed) logger.info(`onProjectWritten: project ${pid} deleted — financials removed`);
       return;
     }
-    // Only act when the base doc actually carries money. The trigger's OWN strip write
-    // re-fires this; by then money is gone (guard false) → skip. No loop, no sibling wipe.
-    if (!projectHasEmbeddedMoney(after)) return;
-    // 1) Mirror the FULL money (incl items with money) → gated sibling. Read the
-    // sibling first so stripped items can inherit their existing mirrored money.
-    const prevSnap = await finRef.get().catch(() => null);
-    const finAfter = buildProjectFin(after, prevSnap && prevSnap.exists ? prevSnap.data() : null);
-    finAfter.updated_at = new Date().toISOString();
-    await finRef.set(finAfter, { merge: true });
-    // 2) Strip the money from the base doc (the leak closure); new edits self-heal here.
-    const strip = buildProjectStrip(after);
-    if (strip) await event.data.after.ref.update(strip);
-    logger.info(`onProjectWritten: project ${pid} mirrored + base stripped`);
+    // Act only when this write carries money or changed the items. The trigger's OWN
+    // strip write re-fires this; by then neither is true → skip. No loop.
+    const reconcile = itemsChanged(before, after);
+    if (!projectHasEmbeddedMoney(after) && !reconcile) return;
+    // Read the project and its money copy together and write both together, from the
+    // project as it is NOW, so a late or out-of-order event cannot write stale prices.
+    const did = await db.runTransaction(async (tx) => {
+      const [proj, fin] = [await tx.get(projRef), await tx.get(finRef)];
+      if (!proj.exists) return null;
+      const plan = planProjectMirror(proj.data(), fin.exists ? fin.data() : null, { itemsChanged: reconcile });
+      if (plan.fin) tx.set(finRef, { ...plan.fin, updated_at: new Date().toISOString() }, { merge: true });
+      if (plan.strip) {
+        for (const k of Object.keys(plan.strip)) { if (plan.strip[k] === DELETE_FIELD) plan.strip[k] = admin.firestore.FieldValue.delete(); }
+        tx.update(projRef, plan.strip);
+      }
+      return { mirrored: !!plan.fin, stripped: !!plan.strip };
+    });
+    if (did && (did.mirrored || did.stripped)) logger.info(`onProjectWritten: project ${pid}${did.mirrored ? ' mirrored' : ''}${did.stripped ? ' base stripped' : ''}`);
   },
 );
 
@@ -2833,8 +2809,19 @@ exports.adminExportData = onCall(
 exports.adminRestoreData = onCall(
   { region: 'us-central1', memory: '1GiB', timeoutSeconds: 540 },
   async (req) => {
-    const { appId, collection: colName, docs, wipe, merge, registerApp } = req.data || {};
+    const { appId, collection: colName, docs, wipe, merge, registerApp, restore } = req.data || {};
     await assertAdmin(req.auth, appId);
+    // Op 0 — mark a restore as running / finished. While it runs, deleting a project
+    // doc does not delete its money copy (onProjectWritten). The mark expires by
+    // itself, so a restore that is abandoned cannot leave it on.
+    if (restore === 'begin') {
+      await restoreMarkerRef(appId).set({ until: Date.now() + 90 * 60 * 1000, started_by: req.auth.uid, started_at: new Date().toISOString() });
+      return { ok: true };
+    }
+    if (restore === 'end') {
+      await restoreMarkerRef(appId).delete();
+      return { ok: true };
+    }
     if (!isValidCollectionName(colName)) {
       throw new HttpsError('invalid-argument', 'Invalid collection name');
     }
