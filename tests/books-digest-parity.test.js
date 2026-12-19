@@ -234,12 +234,16 @@ describe('books-digest.cjs parity with client source', () => {
   it('buildAccountingSnapshot matches the original (fyFilter = "2025-26")', () => {
     const { orig, port } = snapshotFor('2025-26');
     expect(port).toEqual(orig);
-    // FY filter is live: prior-FY project p3 and payment pay2 drop out,
-    // and the fy_rollover opening balance ob2 comes IN for the specific FY.
+    // FY filter is live: prior-FY project p3 and payment pay2 drop out as entries
+    // of this year, and their effect comes in as balances brought forward ('B/F').
+    // The saved fy_rollover opening balance ob2 is NOT read: brought-forward
+    // figures are worked out from the earlier entries (tests/fy-brought-forward).
     expect(orig.nonInvoicedSalesBook.length).toBe(0);
     expect(orig.journal.some((r) => r.refNo === 'NEFT-123')).toBe(true);
     expect(orig.journal.some((r) => r.refNo === 'pay2')).toBe(false);
-    expect(orig.journal.some((r) => r.source === 'opening_balance' && r.refNo === 'ob2')).toBe(true);
+    expect(orig.journal.some((r) => r.source === 'opening_balance' && r.refNo === 'ob2')).toBe(false);
+    expect(orig.journal.some((r) => r.source === 'opening_balance' && r.refNo === 'B/F')).toBe(true);
+    expect(Math.abs(orig.balanceSheet.unclassifiedDifference)).toBeLessThan(0.01);
   });
 
   it('buildAccountingSnapshot matches the original (fyFilter = "2024-25")', () => {

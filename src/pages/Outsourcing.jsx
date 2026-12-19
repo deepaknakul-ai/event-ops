@@ -612,6 +612,7 @@ const Outsourcing = ({ projects, clients, inventory, role, currentEmpId = null, 
   const handleCreatePO = async () => {
       if (!can(role, 'outsourcing', 'create')) return addToast('Access denied: only Admin and Project Manager can create Purchase Orders.', 'error');
       if (!poForm.po_no || !poForm.date) return addToast("PO Number and Date required", 'error');
+      if (!assertFYNotLocked(poForm.date, lockedFYs)) return;
       const pId = selectedProjectId || poVendorData?.projectId;
       if (!pId) return addToast("Project context missing", 'error');
 
@@ -704,6 +705,8 @@ const Outsourcing = ({ projects, clients, inventory, role, currentEmpId = null, 
   const handleUpdatePO = async () => {
       if (!can(role, 'outsourcing', 'edit')) return addToast('Access denied: only Admin and Project Manager can update Purchase Orders.', 'error');
       if (!poForm.po_no || !poForm.date) return addToast("PO Number and Date required", 'error');
+      // Both the date it had and the date it is getting: either year would change.
+      if (!assertFYNotLocked(editingPO?.date, lockedFYs) || !assertFYNotLocked(poForm.date, lockedFYs)) return;
       const pId = selectedProjectId || editingPO?.projectId;
       if (!pId) return addToast("Project context missing", 'error');
 
@@ -826,6 +829,8 @@ const Outsourcing = ({ projects, clients, inventory, role, currentEmpId = null, 
       if (!can(role, 'outsourcing', 'edit')) return addToast('Access denied: insufficient permissions.', 'error');
       const pId = selectedProjectId || po.projectId;
       if (!pId) return;
+      // Cancelling (or restoring) a PO removes (or adds) its cost in the PO's own year.
+      if ((newStatus === 'Cancelled' || po.status === 'Cancelled') && !assertFYNotLocked(po.date, lockedFYs)) return;
 
       if (newStatus === 'Cancelled') {
           if (!await confirmDialog("Are you sure you want to cancel this PO? This will release the allocated inventory for re-allocation.")) return;

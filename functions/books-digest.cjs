@@ -414,8 +414,14 @@ const buildAccountingSnapshot = ({
   fiscalYearClosings = [],
   fyFilter = 'all',
   partyAccounts = [],   // M-5: stable name/alias lookup for party ledger rows
+  // Internal: build the books for everything BEFORE this financial year, to work
+  // out what a year's view brings forward. Not for callers.
+  _before = null,
 }) => {
-  const inFY = (dateStr) => (fyFilter === 'all' ? true : getFYFromDate(dateStr) === fyFilter);
+  // 'YYYY-YY' labels sort in date order, so "before" is a plain comparison.
+  const inFY = (dateStr) => (_before
+    ? getFYFromDate(dateStr) < _before
+    : (fyFilter === 'all' ? true : getFYFromDate(dateStr) === fyFilter));
 
   // M-5: map from 'party_{entityId}' → party_accounts doc for display name resolution.
   const partyAccountsById = (partyAccounts || []).reduce((acc, pa) => {
@@ -976,17 +982,36 @@ const buildAccountingSnapshot = ({
       );
     });
 
+  // ── Balances brought forward ────────────────────────────────────────────────
+  // A single-year view opens with the closing position of everything before it,
+  // worked out here from the earlier entries themselves. It is therefore right
+  // whether or not the earlier year has been closed, and it cannot go stale when
+  // an earlier year changes. (Year Close also SAVES these figures as opening-
+  // balance rows marked 'fy_rollover'; those saved copies are never read here.)
+  if (!_before && /^\d{4}-\d{2}$/.test(String(fyFilter))) {
+    const earlier = buildAccountingSnapshot({
+      clients, projects, taxInvoices, purchaseInvoices, payments, vendorPayments, payouts, expenses, advances,
+      employees, chartOfAccounts, openingBalances, manualJournalEntries, fiscalYearClosings, partyAccounts,
+      fyFilter: 'all', _before: fyFilter,
+    });
+    const date = fiscalYearStartDate(fyFilter);
+    const meta = { date, fy: getFYFromDate(date), source: 'opening_balance', refNo: 'B/F', remarks: 'Brought forward from earlier years' };
+    earlier.carryForward.forEach((row) => {
+      const amount = round2(Math.abs(row.balance));
+      if (amount <= 0) return;
+      pushDoubleEntry(journal, meta, [row.balance < 0
+        ? { debitAccount: 'Opening Balance Equity', creditAccount: row.account, creditAccountId: row.accountId, amount }
+        : { debitAccount: row.account, debitAccountId: row.accountId, creditAccount: 'Opening Balance Equity', amount }]);
+    });
+  }
+
   openingBalances
     .filter((row) => {
-      // CRITICAL FIX: Filter by FY, not by date (prevents double counting after rollover)
-      if (fyFilter === 'all') {
-        // When viewing all FYs, EXCLUDE rollover opening balances because the
-        // underlying transactions from prior FYs are already included in the journal.
-        // Only keep manually-entered / initial-setup opening balances.
-        return row.source !== 'fy_rollover';
-      }
-      // When viewing specific FY, ONLY include opening balances FOR THAT FY
-      return row.fy === fyFilter;
+      // Saved copies of a brought-forward balance: derived above instead.
+      if (row.source === 'fy_rollover') return false;
+      if (_before) return (row.fy || getFYFromDate(row.date)) < _before;
+      // All years: every hand-entered opening balance. One year: that year's.
+      return fyFilter === 'all' ? true : row.fy === fyFilter;
     })
     .forEach((row) => {
       const amount = round2(row.amount);
@@ -1037,9 +1062,17 @@ const buildAccountingSnapshot = ({
       }
     });
 
+  // A year-closing voucher (Dr P&L Closing / Cr Retained Earnings) only restates a
+  // year's own profit. When carrying forward, the profit is taken from the income
+  // and expense accounts themselves, so the voucher is left out there.
+  const closingVoucherFys = new Set(manualJournalEntries
+    .filter((row) => row.source === 'fy_closing' && row.status !== 'cancelled')
+    .map((row) => row.fy || getFYFromDate(row.date)));
+
   manualJournalEntries
     .filter((row) => row.status !== 'cancelled')
     .filter((row) => inFY(row.date))
+    .filter((row) => !(_before && row.source === 'fy_closing'))
     .forEach((row) => {
       (row.entries || []).forEach((entry) => {
         const amount = round2(entry.amount);
@@ -1058,8 +1091,12 @@ const buildAccountingSnapshot = ({
       });
     });
 
+  // The closing record repeats the transfer its voucher already posted. Post it from
+  // here only for an old closing that has no voucher, so it is never counted twice.
   fiscalYearClosings
     .filter((row) => row.status === 'closed')
+    .filter(() => !_before)
+    .filter((row) => !closingVoucherFys.has(row.fy || getFYFromDate(row.date)))
     .filter((row) => inFY(row.date || fiscalYearStartDate(row.fy)))
     .forEach((row) => {
       const entry = row.transferEntry;
@@ -1253,6 +1290,23 @@ const buildAccountingSnapshot = ({
     Math.abs(plResidue - plExceptionsTotal) < 0.01,
     `residue ${plResidue} vs abnormal-sign total ${plExceptionsTotal}`);
 
+  // What the following year opens with: every balance-sheet account as it stands,
+  // with the whole profit or loss of the period moved into Retained Earnings.
+  // (Only built for the internal "everything before a year" run.)
+  const carryForward = [];
+  if (_before) {
+    let retained = 0;
+    ledger.forEach((row) => {
+      if (classifyBsRow(row).bucket === 'pl') return;
+      const name = String(row.account || '').trim();
+      if (/^profit\s+and\s+loss\s+closing$/i.test(name)) return;
+      if (/^retained\s+earnings$/i.test(name)) { retained += row.balance || 0; return; }
+      if (Math.abs(row.balance || 0) > 0.009) carryForward.push({ account: row.account, accountId: row.accountId || null, balance: row.balance });
+    });
+    retained = round2(retained - plRowsNet); // profit is a credit: it lowers the Dr-positive balance
+    if (Math.abs(retained) > 0.009) carryForward.push({ account: 'Retained Earnings', accountId: null, balance: retained });
+  }
+
   const cashBalance = bs.assets.cashAndBank;
   const receivableTotal = bs.assets.accountsReceivable;
   const advanceAsset = bs.assets.employeeAdvances;
@@ -1268,6 +1322,7 @@ const buildAccountingSnapshot = ({
   const equityTotal = round2(Object.values(bs.equity).reduce((s, v) => s + v, 0) + netProfit);
 
   return {
+    ...(_before ? { carryForward } : {}),
     clients,
     fyFilter,
     salesBook,  // INVOICED SALES (from tax_invoices)

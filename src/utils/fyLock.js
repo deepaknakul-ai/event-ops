@@ -26,6 +26,16 @@ export const assertFYNotLocked = (dateStr, lockedFYs = [], opts = {}) => {
   const { alertFn = (msg) => { if (typeof alert === 'function') notify(msg, 'info'); } } = opts;
   if (!isFYLocked(dateStr, lockedFYs)) return true;
   const fy = getFYFromDate(dateStr);
-  alertFn(`Cannot save: financial year ${fy} is locked. Unlock it from Admin → FY Locking before posting backdated entries.`);
+  alertFn(`Cannot save: financial year ${fy} is closed or locked. To change it, undo the year close (Accounting → Year Close) or unlock it (Admin → FY Locking).`);
   return false;
+};
+
+/**
+ * The years nothing may be saved into: those the owner locked by hand, plus every
+ * closed year. Closing a year fixes its profit and what the next year opens with,
+ * so a closed year must not change until its close is undone.
+ */
+export const effectiveLockedFYs = (lockedFYs = [], fiscalYearClosings = []) => {
+  const closed = (fiscalYearClosings || []).filter((row) => row && row.status === 'closed').map((row) => row.fy);
+  return [...new Set([...(Array.isArray(lockedFYs) ? lockedFYs : []), ...closed])].filter(Boolean).sort();
 };

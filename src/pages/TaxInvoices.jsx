@@ -626,6 +626,10 @@ const TaxInvoices = ({
     const invoice = cancelConfirm.invoice;
     if (!invoice) return;
     if (!cancelReason.trim()) return addToast('Please enter a reason for cancellation.', 'error');
+    // Cancelling removes the invoice's sale and GST from its own year. In a closed or
+    // locked year that would change figures that are final (and a GST return already
+    // filed): raise a credit note dated today instead.
+    if (!assertFYNotLocked(invoice.invoice_date, lockedFYs, { alertFn: (msg) => addToast(`${msg} For an invoice of a closed year, raise a credit note dated today (Accounting → Credit / Debit Notes).`, 'error') })) return;
     // Partnership: cancelling an issued GST invoice is a firm-level event and
     // needs TWO partner signatures (rules-enforced). Offer to raise the request.
     if (partnershipActive(orgSettings, partnership)) {

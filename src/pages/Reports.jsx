@@ -10,48 +10,12 @@ import autoTable from 'jspdf-autotable';
 import * as XLSX from '@e965/xlsx';
 import { formatCurrency, getProjectGrandTotal, getProjectGST, getFinancialYear, getEffectivePOCost, getProjectGSTBreakdown, getGSTR1Category, fmtDate, round2, isProjectInvoiced, sumLogisticsRecord, isActiveTaxInvoice } from '../utils/helpers';
 import { GST_STATE_CODES } from '../utils/constants';
-import { buildAccountingSnapshot } from '../utils/accounting';
 import { purchaseGstSplit } from '../utils/aiAccountant';
 import { can } from '../utils/permissions';
 import { drawColumn } from '../utils/pdf/layout';
+import { buildMergedSnapshot, findPartyRow } from '../utils/reportSnapshot';
 
 const isExpenseExcludedStatus = (status) => status === 'Rejected' || status === 'Disapproved';
-
-// C-3: Build a multi-FY merged snapshot for Reports. We invoke
-// buildAccountingSnapshot per FY in the date range and merge the journal +
-// ledger so summary reports (ageing, balance summary, P&L totals) draw from
-// the same double-entry source of truth as the Accounting module.
-const buildMergedSnapshot = ({ fyList, ...inputs }) => {
-  const fys = (fyList && fyList.length > 0) ? fyList : ['ALL'];
-  const merged = { journal: [], partyMap: {}, profitAndLoss: { revenue: 0, costOfGoodsSold: 0, grossProfit: 0, operatingExpenses: 0, netProfit: 0 } };
-  fys.forEach((fy) => {
-    const snap = buildAccountingSnapshot({ ...inputs, fyFilter: fy === 'ALL' ? null : fy });
-    merged.journal.push(...(snap.journal || []));
-    (snap.ledger || []).forEach((row) => {
-      if (!row.account.startsWith('Party:')) return;
-      // M-5: group by stable accountId (immune to rename) when available.
-      const key = row.accountId || row.account;
-      const cur = merged.partyMap[key] || { account: row.account, accountId: row.accountId || null, debit: 0, credit: 0, entries: [] };
-      cur.debit += row.debit;
-      cur.credit += row.credit;
-      cur.entries.push(...(row.entries || []));
-      merged.partyMap[key] = cur;
-    });
-    if (snap.profitAndLoss) {
-      merged.profitAndLoss.revenue += snap.profitAndLoss.revenue || 0;
-      merged.profitAndLoss.costOfGoodsSold += snap.profitAndLoss.costOfGoodsSold || 0;
-      merged.profitAndLoss.grossProfit += snap.profitAndLoss.grossProfit || 0;
-      merged.profitAndLoss.operatingExpenses += snap.profitAndLoss.operatingExpenses || 0;
-      merged.profitAndLoss.netProfit += snap.profitAndLoss.netProfit || 0;
-    }
-  });
-  // Finalize party balances
-  Object.values(merged.partyMap).forEach((p) => {
-    p.balance = Math.round((p.debit - p.credit) * 100) / 100;
-    p.balanceType = p.balance >= 0 ? 'Dr' : 'Cr';
-  });
-  return merged;
-};
 
 const fysInRange = (startDate, endDate) => {
   // Returns the list of FYs spanned by [startDate, endDate]. If either is
@@ -131,16 +95,7 @@ const Reports = ({
   }, [startDate, endDate, clients, projects, taxInvoices, purchaseInvoices, payments, vendorPayments, payouts, expenses, advances, employees, chartOfAccounts, openingBalances, fiscalYearClosings, journalEntries, partyAccounts]);
 
   // M-5: lookup by stable accountId first; fall back to name-based key for legacy rows.
-  const getPartyBalanceFromSnapshot = (entityName, entityId) => {
-    if (entityId) {
-      const idKey = `party_${entityId}`;
-      const byId = accountingSnapshot.partyMap[idKey];
-      if (byId) return byId.balance;
-    }
-    const key = `Party: ${entityName || 'Unknown Party'}`;
-    const row = accountingSnapshot.partyMap[key];
-    return row ? row.balance : 0;
-  };
+  const getPartyBalanceFromSnapshot = (entityName, entityId) => findPartyRow(accountingSnapshot, { id: entityId, name: entityName })?.balance || 0;
 
   // --- Data Preparation Logic ---
   const reportData = useMemo(() => {
@@ -1019,8 +974,7 @@ const Reports = ({
       return clients
         .filter(c => c.type === 'Client' || c.type === 'Both')
         .map(c => {
-          const partyKey = `Party: ${c.name}`;
-          const partyRow = accountingSnapshot.partyMap[partyKey];
+          const partyRow = findPartyRow(accountingSnapshot, c);
           if (!partyRow || partyRow.balance <= 0.01) return null;
 
           // FIFO match credits (payments) against debits (invoices/projects)

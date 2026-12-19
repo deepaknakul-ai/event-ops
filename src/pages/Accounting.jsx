@@ -62,6 +62,7 @@ import AiInsightsPanel from '../components/accounting/AiInsightsPanel';
 import { enqueueDraft, flushQueue, queueSize } from '../utils/offlineDraftQueue';
 import { exportReport as exportReportImpl, exportGstToExcel as exportGstToExcelImpl, exportGstrJson as exportGstrJsonImpl, exportAiEntries as exportAiEntriesImpl } from '../utils/accountingExports';
 import { getGstPeriodOptions, inGstPeriod, gstReturnPeriod, gstPeriodLabel } from '../utils/gstPeriod';
+import { closeBlocker, planUndoClose, reversalBlocker, reversalLines } from '../utils/fyClose';
 
 const TABS = [
   // ── Money Overview (layman-friendly first) ──
@@ -1187,18 +1188,8 @@ const Accounting = ({
       addToast('Access denied.', 'error');
       return;
     }
-    if (!entry || !Array.isArray(entry.entries) || entry.entries.length === 0) {
-      addToast('Nothing to reverse on this voucher.', 'error');
-      return;
-    }
-    if (entry.reversed || entry.reversed_by) {
-      addToast('This voucher has already been reversed.', 'info');
-      return;
-    }
-    if (entry.source === 'fy_closing') {
-      addToast('FY-closing vouchers cannot be reversed individually. Reopen the FY instead.', 'error');
-      return;
-    }
+    const blocked = reversalBlocker(entry, manualJournalEntries);
+    if (blocked) return addToast(blocked, blocked.includes('already') ? 'info' : 'error');
     const reversalDate = new Date().toISOString().slice(0, 10);
     const fy = getFYFromDate(reversalDate);
     if (!assertFYNotLocked(reversalDate, lockedFYs)) return;
@@ -1210,13 +1201,7 @@ const Accounting = ({
     try {
       setIsSaving(true);
       const voucherNo = await generateJournalVoucherNumber({ db, appId, dateStr: reversalDate });
-      const reversedEntries = entry.entries.map((line) => ({
-        debitAccount: line.creditAccount,
-        creditAccount: line.debitAccount,
-        amount: line.amount,
-        original_amount: line.original_amount,
-        currency: line.currency,
-      }));
+      const reversedEntries = reversalLines(entry.entries);
       const payload = {
         voucher_no: voucherNo,
         fy,
@@ -1233,21 +1218,28 @@ const Accounting = ({
         created_by: user?.uid || '',
         created_at: new Date().toISOString(),
       };
-      const ref = await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'journal_entries'), payload);
-      // Mark original as reversed so the UI hides the button + audit links the
-      // pair. Writes BOTH flag families so the chat path sees it too (B6 fix).
-      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'journal_entries', entry.id), {
+      // The reversal and the mark on the original are saved together or not at all.
+      // Saved separately, a refused mark left the reversal posted and the Reverse
+      // button still showing, so each click posted another reversal.
+      const ref = doc(collection(db, 'artifacts', appId, 'public', 'data', 'journal_entries'));
+      const batch = writeBatch(db);
+      batch.set(ref, payload);
+      batch.update(doc(db, 'artifacts', appId, 'public', 'data', 'journal_entries', entry.id), {
         reversed: true,
         reversed_by: voucherNo,
         reversed_by_voucher_id: ref.id,
         reversed_by_voucher_no: voucherNo,
         reversed_at: new Date().toISOString(),
       });
+      await batch.commit();
       logAction('journal_entries', 'reverse', ref.id, payload, `Reversed JV ${entry.voucher_no || entry.id} via ${voucherNo}`);
       addToast(`Reversal voucher ${voucherNo} posted`, 'success');
     } catch (err) {
       console.error(err);
-      addToast('Failed to post reversal voucher', 'error');
+      const denied = err?.code === 'permission-denied' || /insufficient|permission/i.test(err?.message || '');
+      addToast(denied
+        ? `Nothing was posted. ${entry.voucher_no || 'This voucher'} is in a year the owner has locked in Admin Tools, so it cannot be marked as reversed. Ask the owner to unlock that year, reverse the voucher, then lock it again.`
+        : 'Failed to post reversal voucher. Nothing was posted.', 'error');
     }
     setIsSaving(false);
   };
@@ -2493,8 +2485,8 @@ const Accounting = ({
     if (!canEditFinance) return addToast('Access denied.', 'error');
     if (fyFilter === 'all') return addToast('Select a specific FY first.', 'error');
 
-    const alreadyClosed = fiscalYearClosings.some((row) => row.fy === fyFilter && row.status === 'closed');
-    if (alreadyClosed) return addToast(`${fyFilter} is already closed.`, 'error');
+    const blocked = closeBlocker({ fy: fyFilter, closings: fiscalYearClosings, journals: manualJournalEntries, today: new Date().toISOString().slice(0, 10) });
+    if (blocked) return addToast(blocked, 'error');
 
     // Partnership: closing a year is a firm-level event — it needs TWO named
     // partners' signatures on a pending_actions/fy_close_{fy} request first
@@ -2800,6 +2792,7 @@ const Accounting = ({
       `Are you sure you want to UNDO the closing of FY ${closingRow.fy}?\n\n` +
       `This will:\n` +
       `• Delete the closing journal entry (${closingRow.voucher_no || 'N/A'})\n` +
+      `• Delete the partners' profit-share voucher for ${closingRow.fy}, if there is one\n` +
       `• Remove rolled-over opening balances for ${closingRow.next_fy}\n` +
       `• Reopen FY ${closingRow.fy} for editing\n\n` +
       `This action cannot be undone automatically.`
@@ -2845,31 +2838,14 @@ const Accounting = ({
 
       const batch = writeBatch(db);
 
-      // 1. Delete the closing journal entry if it exists
-      if (closingRow.voucher_no) {
-        const jeSnap = await getDocs(
-          collection(db, 'artifacts', appId, 'public', 'data', 'journal_entries')
-        );
-        jeSnap.docs.forEach((d) => {
-          const data = d.data();
-          if (data.source === 'fy_closing' && data.voucher_no === closingRow.voucher_no) {
-            batch.delete(d.ref);
-          }
-        });
-      }
-
-      // 2. Delete rolled-over opening balances for the next FY
-      if (closingRow.next_fy) {
-        const obSnap = await getDocs(
-          collection(db, 'artifacts', appId, 'public', 'data', 'opening_balances')
-        );
-        obSnap.docs.forEach((d) => {
-          const data = d.data();
-          if (data.source === 'fy_rollover' && data.closed_from_fy === closingRow.fy) {
-            batch.delete(d.ref);
-          }
-        });
-      }
+      // 1 + 2. The closing voucher, the partners' profit-share voucher (left behind
+      // before, so closing again credited the partners twice) and the balances saved
+      // for the next year. See planUndoClose.
+      const col = (name) => collection(db, 'artifacts', appId, 'public', 'data', name);
+      const [jeSnap, obSnap] = await Promise.all([getDocs(col('journal_entries')), getDocs(col('opening_balances'))]);
+      const plan = planUndoClose(closingRow, jeSnap.docs.map((d) => ({ id: d.id, ...d.data() })), obSnap.docs.map((d) => ({ id: d.id, ...d.data() })));
+      plan.journalIds.forEach((id) => batch.delete(doc(col('journal_entries'), id)));
+      plan.openingIds.forEach((id) => batch.delete(doc(col('opening_balances'), id)));
 
       // 3. Delete the fiscal_year_closings record
       const closeRef = doc(db, 'artifacts', appId, 'public', 'data', 'fiscal_year_closings', closingRow.fy);
@@ -4729,6 +4705,9 @@ const Accounting = ({
 
       {activeTab === 'opening' && (
         <div className="space-y-3">
+          <div className="rounded-xl border border-blue-200 bg-blue-50 p-3 text-sm text-blue-800">
+            Balances from earlier years are brought forward automatically, whether or not those years are closed. Enter an opening balance here only for amounts from before you started keeping these books in RentalOps.
+          </div>
           <div className="rounded-xl border border-slate-200 bg-white p-3 grid gap-2 sm:grid-cols-6">
             <select className="rounded border border-slate-300 px-2 py-2 text-sm text-black" value={openingForm.fy} onChange={(e) => setOpeningForm((f) => ({ ...f, fy: e.target.value }))}>
               <option value="">Select FY</option>
@@ -4763,6 +4742,9 @@ const Accounting = ({
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {openingBalances
+                    // Saved copies from a year close are not listed: the books work the
+                    // brought-forward balances out from the earlier entries themselves.
+                    .filter((row) => row.source !== 'fy_rollover')
                     .filter((row) => (fyFilter === 'all' ? true : row.fy === fyFilter))
                     .slice()
                     .sort((a, b) => (b.fy || '').localeCompare(a.fy || '') || (b.date || '').localeCompare(a.date || ''))
@@ -4865,7 +4847,7 @@ const Accounting = ({
           )}
 
           <div className="rounded-xl border border-slate-200 bg-white p-4">
-            <div className="text-sm text-slate-600">Close selected FY and auto-roll opening balances to next FY.</div>
+            <div className="text-sm text-slate-600">Closing a year posts its profit or loss to Retained Earnings and stops any further change to that year. The next year already opens with the balances brought forward, so you do not need to close a year to carry them.</div>
             <div className="mt-2 text-sm">Current FY: <span className="font-semibold">{fyFilter === 'all' ? 'Select FY' : fyFilter}</span></div>
             <div className="text-sm">Next FY: <span className="font-semibold">{fyFilter === 'all' ? '-' : getNextFinancialYear(fyFilter)}</span></div>
             <div className="text-sm">Net Profit/Loss to transfer: <span className="font-semibold">{formatCurrency(snapshot.profitAndLoss.netProfit)}</span></div>
