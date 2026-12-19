@@ -9,12 +9,20 @@ import { ConfirmDeleteModal } from '../components/Shared';
 import { formatCurrency, getEffectivePOCost, getFYFromDate, fmtDate } from '../utils/helpers';
 import { can } from '../utils/permissions';
 import { needsPartnerApproval } from '../utils/partnership';
+import { confirmDialog } from '../utils/dialog';
+import { useSingleFlight } from '../utils/useSingleFlight';
+import { projectsForParty, withParty, projectIdForSave, findSameEntry } from '../utils/financeForm';
 
 const isExpenseExcludedStatus = (status) => status === 'Rejected' || status === 'Disapproved';
 
 const Finance = ({ clients, employees, projects, payments, payouts, vendorPayments = [], expenses, advances, role, db, appId, user, logAction, lockedFYs = [], orgSettings = null, partnership = null, currentEmpId = null }) => {
   const [activeTab, setActiveTab] = useState('client_in'); // 'client_in' or 'emp_out'
   const [editingId, setEditingId] = useState(null);
+  // The party and project of the record being edited, as saved (see projectIdForSave).
+  const [editOriginal, setEditOriginal] = useState(null);
+  // One save at a time: a second click while the first was still saving used to
+  // record the same payment twice.
+  const [saving, runSave] = useSingleFlight();
   const [form, setForm] = useState({
     entity_id: '', amount: '', date: new Date().toISOString().split('T')[0],
     mode: 'Bank Transfer', reference: '', remarks: '', project_id: '', party_company_id: '',
@@ -70,6 +78,7 @@ const Finance = ({ clients, employees, projects, payments, payouts, vendorPaymen
   const handleEdit = (item) => {
     if (isFYLocked(item.date)) return notify(`FY ${getFYFromDate(item.date)} is locked. Cannot edit transactions in a locked financial year.`, 'error');
     setEditingId(item.id);
+    setEditOriginal({ entity_id: item.client_id || item.employee_id || item.vendor_id, project_id: item.project_id || '' });
     setForm({
         entity_id: item.client_id || item.employee_id || item.vendor_id,
         amount: item.amount,
@@ -107,6 +116,7 @@ const Finance = ({ clients, employees, projects, payments, payouts, vendorPaymen
 
   const cancelEdit = () => {
     setEditingId(null);
+    setEditOriginal(null);
     setForm({
         entity_id: '', amount: '', date: new Date().toISOString().split('T')[0],
       mode: 'Bank Transfer', reference: '', remarks: '', project_id: '', party_company_id: '', payout_type: 'salary'
@@ -120,6 +130,15 @@ const Finance = ({ clients, employees, projects, payments, payouts, vendorPaymen
     logAction('payments', 'approve', item.id, item, `Approved on-site receipt from ${item.client_name}`);
   };
 
+  // Before a NEW entry: is the same party, date and amount already recorded?
+  // Asks instead of blocking, because two equal payments on one day do happen.
+  const okToAddAgain = async (records, partyField, partyId, partyName) => {
+    if (editingId) return true;
+    const same = findSameEntry(records, { partyField, partyId, amount: form.amount, date: form.date });
+    if (!same) return true;
+    return confirmDialog(`${formatCurrency(parseFloat(form.amount))} for ${partyName} dated ${fmtDate(form.date)} is already recorded${same.reference ? ` (ref ${same.reference})` : ''}. Save another entry for the same amount?`);
+  };
+
   const handleClientPayment = async () => {
     if (!can(role, 'finance', 'create')) return notify('Access denied: only Admin, Accountant and Manager can record payments.', 'error');
     if (!form.entity_id || !form.amount) return notify("Select Client and Amount", 'error');
@@ -129,11 +148,13 @@ const Finance = ({ clients, employees, projects, payments, payouts, vendorPaymen
     const client = clients.find(c => c.id === form.entity_id);
     const companies = getEntityCompanies(client);
     const selectedCompany = companies.find(c => c.id === (form.party_company_id || 'primary')) || companies[0] || null;
+    if (!await okToAddAgain(payments, 'client_id', client.id, client.name)) return;
 
     const data = {
       client_id: client.id,
       client_name: client.name,
-      project_id: form.project_id || 'general',
+      // Never a project that belongs to another client.
+      project_id: projectIdForSave({ projectId: form.project_id, partyId: client.id, kind: 'client', projects, original: editOriginal }),
       party_company_id: selectedCompany?.id || '',
       party_company_name: selectedCompany?.name || '',
       party_company_gstin: selectedCompany?.gstin || '',
@@ -173,6 +194,7 @@ const Finance = ({ clients, employees, projects, payments, payouts, vendorPaymen
     if (editingId && !form.payout_type) return notify('Select what this payment was for (Salary / Reimbursement / Advance) — it decides how the books record it.', 'error');
     if (isFYLocked(form.date)) return notify(`FY ${getFYFromDate(form.date)} is locked. You cannot add or edit transactions in a locked financial year.`, 'error');
     const emp = employees.find(e => e.id === form.entity_id);
+    if (!await okToAddAgain(payouts, 'employee_id', emp.id, emp.name)) return;
 
     const data = {
       employee_id: emp.id,
@@ -213,11 +235,13 @@ const Finance = ({ clients, employees, projects, payments, payouts, vendorPaymen
     const vendor = clients.find(c => c.id === form.entity_id);
     const companies = getEntityCompanies(vendor);
     const selectedCompany = companies.find(c => c.id === (form.party_company_id || 'primary')) || companies[0] || null;
+    if (!await okToAddAgain(vendorPayments, 'vendor_id', vendor.id, vendor.name)) return;
 
     const data = {
       vendor_id: vendor.id,
       vendor_name: vendor.name,
-      project_id: form.project_id || 'general',
+      // Never a project this vendor has no order on.
+      project_id: projectIdForSave({ projectId: form.project_id, partyId: vendor.id, kind: 'vendor', projects, original: editOriginal }),
       party_company_id: selectedCompany?.id || '',
       party_company_name: selectedCompany?.name || '',
       party_company_gstin: selectedCompany?.gstin || '',
@@ -394,15 +418,12 @@ const Finance = ({ clients, employees, projects, payments, payouts, vendorPaymen
                 <label className="text-xs font-bold text-slate-700 uppercase">{activeTab === 'client_in' ? 'Received From Client' : activeTab === 'vendor_out' ? 'Pay To Vendor' : 'Pay To Employee'}</label>
                 <select className="w-full rounded border p-2 bg-slate-50 text-black" value={form.entity_id ? (form.party_company_id && form.party_company_id !== 'primary' ? `${form.entity_id}::${form.party_company_id}` : form.entity_id) : ''} onChange={e => {
                   if (activeTab === 'emp_out') {
-                    setForm({...form, entity_id: e.target.value, party_company_id: 'primary'});
+                    setForm(withParty(form, { entity_id: e.target.value, party_company_id: 'primary' }));
                     return;
                   }
                   const selected = financeEntityOptions.find(x => x.value === e.target.value);
-                  setForm({
-                    ...form,
-                    entity_id: selected?.entity_id || '',
-                    party_company_id: selected?.company_id || 'primary'
-                  });
+                  // A different party drops the chosen project (it was the other party's).
+                  setForm(withParty(form, { entity_id: selected?.entity_id, party_company_id: selected?.company_id }));
                 }}>
                   <option value="">-- Select --</option>
                   {activeTab === 'client_in'
@@ -442,7 +463,7 @@ const Finance = ({ clients, employees, projects, payments, payouts, vendorPaymen
                      });
                    }}>
                       <option value="">General / On Account</option>
-                      {projects.filter(p => p.client_id === form.entity_id).map(p => (
+                      {projectsForParty(projects, form.entity_id, activeTab === 'vendor_out' ? 'vendor' : 'client').map(p => (
                         <option key={p.id} value={p.id}>{p.project_name} ({p.status})</option>
                       ))}
                    </select>
@@ -529,10 +550,18 @@ const Finance = ({ clients, employees, projects, payments, payouts, vendorPaymen
                   <button onClick={cancelEdit} className="w-full py-2 rounded text-slate-600 font-bold border border-slate-300 hover:bg-slate-50 mb-2">Cancel Edit</button>
               )}
               <button
-                onClick={activeTab === 'client_in' ? handleClientPayment : activeTab === 'vendor_out' ? handleVendorPayment : handleEmpPayout}
-                className={`w-full py-3 rounded text-white font-bold shadow-sm ${activeTab === 'client_in' ? 'bg-green-600 hover:bg-green-700' : activeTab === 'vendor_out' ? 'bg-orange-600 hover:bg-orange-700' : 'bg-red-600 hover:bg-red-700'}`}
+                onClick={() => runSave(async () => {
+                  try {
+                    await (activeTab === 'client_in' ? handleClientPayment : activeTab === 'vendor_out' ? handleVendorPayment : handleEmpPayout)();
+                  } catch (e) {
+                    console.error(e);
+                    notify('Could not save: ' + (e?.message || 'error') + '. Nothing was recorded; please try again.', 'error');
+                  }
+                })}
+                disabled={saving}
+                className={`w-full py-3 rounded text-white font-bold shadow-sm disabled:opacity-50 ${activeTab === 'client_in' ? 'bg-green-600 hover:bg-green-700' : activeTab === 'vendor_out' ? 'bg-orange-600 hover:bg-orange-700' : 'bg-red-600 hover:bg-red-700'}`}
               >
-                {editingId ? 'Update Record' : (activeTab === 'client_in' ? 'Receive Payment' : activeTab === 'vendor_out' ? 'Record Vendor Payment' : 'Process Payout')}
+                {saving ? 'Saving…' : editingId ? 'Update Record' : (activeTab === 'client_in' ? 'Receive Payment' : activeTab === 'vendor_out' ? 'Record Vendor Payment' : 'Process Payout')}
               </button>
             </div>
           </div>

@@ -26,6 +26,7 @@ import {
   getLogisticsLines, sumLogisticsRecord, getDistance, generateSecureToken, isProjectInvoiced, publicLink, getProjectNetTotal, getPackageGstSummary
 } from '../utils/helpers';
 import { gstRateOr } from '../utils/gstRate';
+import { useSingleFlight } from '../utils/useSingleFlight';
 import {
   buildChallanItems, challanValueError, challanValueUpdate, computeChallanValue, getChallanLimits, getChallanOverride,
   getConsignee, isReturnable, packageCostUpdate
@@ -918,7 +919,10 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
     }
   };
 
-  const handleSaveQuickExpense = async () => {
+  // One save at a time: a second click used to log the same expense twice.
+  const [savingQuickExpense, runQuickExpense] = useSingleFlight();
+  const handleSaveQuickExpense = () => runQuickExpense(() => saveQuickExpense());
+  const saveQuickExpense = async () => {
     if (!can(role, 'expenses', 'create')) return addToast('Access denied: insufficient permissions.', 'error');
     if (!quickExpenseForm.amount || !quickExpenseForm.category || !quickExpenseForm.date) {
       addToast('Please fill in all required fields.', 'error');
@@ -3611,7 +3615,7 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
             </div>
             <div className="flex gap-2 pt-2">
               <button onClick={() => setIsQuickExpenseOpen(false)} className="flex-1 rounded border border-slate-300 py-2 text-slate-600 hover:bg-slate-50">Cancel</button>
-              <button onClick={handleSaveQuickExpense} className="flex-1 rounded bg-amber-500 py-2 text-white font-bold hover:bg-amber-600">Submit Expense</button>
+              <button onClick={handleSaveQuickExpense} disabled={savingQuickExpense} className="flex-1 rounded bg-amber-500 py-2 text-white font-bold hover:bg-amber-600 disabled:opacity-50">{savingQuickExpense ? 'Saving…' : 'Submit Expense'}</button>
             </div>
           </div>
         </Modal>

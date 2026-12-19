@@ -10,6 +10,8 @@ import { getLedgerBalance } from '../utils/accounting';
 import { aiExtractStatement, statementRowsToCsv } from '../utils/aiParse';
 import { formatCurrency } from '../utils/helpers';
 import { can } from '../utils/permissions';
+import { confirmDialog } from '../utils/dialog';
+import { bankBookEntries, parseBookRecordId, similarBookEntries } from '../utils/bankBookRecords';
 
 // Base64-encode a byte array in chunks (String.fromCharCode blows the call
 // stack on a whole multi-MB array at once).
@@ -172,7 +174,7 @@ function BookRowCard({ row, bankAccount, partyNames, allAccounts, learned, close
 const TABS = [
   { id: 'matches',   label: 'Matches' },
   { id: 'unmatched', label: 'Unmatched Bank Rows' },
-  { id: 'orphans',   label: 'Unmatched JVs' },
+  { id: 'orphans',   label: 'Unmatched in books' },
 ];
 
 // Legacy composite key used before rows carried a stable `id`. Kept so sessions
@@ -185,6 +187,11 @@ const BankReconciliation = ({
   role,
   user,
   manualJournalEntries = [],
+  // Everything else the books put through the bank (see bankBookRecords.js).
+  payments = [],
+  vendorPayments = [],
+  payouts = [],
+  advances = [],
   chartOfAccounts = [],
   ledger = [],
   partyNames = [],
@@ -438,11 +445,24 @@ const BankReconciliation = ({
     }
   };
 
-  // Only reconcile against journal entries that are still open (default). A
-  // re-uploaded statement therefore cannot re-claim JVs already reconciled.
+  // Everything in the books that goes through the bank: journal vouchers AND
+  // the receipts, vendor payments, payouts and advances recorded elsewhere in
+  // the app. Matching against vouchers alone left those records' statement
+  // lines "unmatched", and booking them put the money in the books twice.
+  const bookEntries = useMemo(
+    () => [...manualJournalEntries, ...bankBookEntries({ payments, vendorPayments, payouts, advances, bankAccountName: bankAccount })],
+    [manualJournalEntries, payments, vendorPayments, payouts, advances, bankAccount],
+  );
+  // Only reconcile against entries that are still open (default). A re-uploaded
+  // statement therefore cannot re-claim entries already reconciled. An entry
+  // counts as reconciled by its own mark OR by a saved match that names it.
+  const reconciledEntryIds = useMemo(
+    () => new Set(learnedMatches.map((m) => m && m.journal_entry_id).filter(Boolean)),
+    [learnedMatches],
+  );
   const jePool = useMemo(
-    () => (excludeReconciled ? manualJournalEntries.filter((je) => !je.reconciled) : manualJournalEntries),
-    [manualJournalEntries, excludeReconciled],
+    () => (excludeReconciled ? bookEntries.filter((je) => !je.reconciled && !reconciledEntryIds.has(je.id)) : bookEntries),
+    [bookEntries, excludeReconciled, reconciledEntryIds],
   );
 
   const result = useMemo(() => {
@@ -489,13 +509,16 @@ const BankReconciliation = ({
     setAcceptedMeta((m) => { const n = { ...m }; delete n[rowId]; return n; });
   };
 
-  // Write one reconcile_matches doc and best-effort flag the JV reconciled.
+  // Write one reconcile_matches doc and best-effort flag the entry reconciled:
+  // the journal voucher, or the receipt / payment / payout / advance it stands for.
   // Shared by "accept match" (persistAccepted) and "book this row". The JV-stamp
   // failure is swallowed here; callers decide how to surface a partial write.
   const markReconciled = async (row, jeId, meta = {}) => {
+    const bookRecord = parseBookRecordId(jeId);
     const payload = {
       row,
       journal_entry_id: jeId,
+      book_record: bookRecord,
       confidence: meta.confidence ?? null,
       reason: meta.reason ?? '',
       bank_account: bankAccount || '',
@@ -505,7 +528,10 @@ const BankReconciliation = ({
     const ref = await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'reconcile_matches'), payload);
     logAction?.('reconcile_matches', 'create', ref.id, payload, `Reconciled ${row.description || row.amount}`);
     try {
-      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'journal_entries', jeId), {
+      const target = bookRecord
+        ? doc(db, 'artifacts', appId, 'public', 'data', bookRecord.collection, bookRecord.id)
+        : doc(db, 'artifacts', appId, 'public', 'data', 'journal_entries', jeId);
+      await updateDoc(target, {
         reconciled: true,
         reconciled_at: new Date().toISOString(),
       });
@@ -545,6 +571,14 @@ const BankReconciliation = ({
   const handleBookConfirm = async (row, tx) => {
     if (!onBookRow || booking) return;
     if (isRowReconciled(row)) { addToast?.('This row is already reconciled', 'info'); return; }
+    // Is this money in the books already? Looks at every entry through the bank,
+    // including ones already reconciled, for the same amount near this date.
+    const similar = similarBookEntries(row, bookEntries, { bankAccountName: bankAccount });
+    if (similar.length > 0) {
+      const s = similar[0];
+      const more = similar.length > 1 ? ` (and ${similar.length - 1} more like it)` : '';
+      if (!await confirmDialog(`The books already have an entry of ${formatCurrency(row.amount)} near this date: ${s.voucher_no || s.id}, ${s.date}, ${s.narration || 'no narration'}${more}. If this bank line is that entry, press Cancel and match it instead. Book a NEW entry anyway?`)) return;
+    }
     setBooking(true);
     let posted;
     try {
@@ -648,7 +682,7 @@ const BankReconciliation = ({
         <h2 className="text-lg font-bold text-slate-800 flex items-center gap-2">
           <ScanLine size={20} className="text-indigo-600" /> Bank Reconciliation
         </h2>
-        <p className="text-xs text-slate-500 mt-1">Upload a bank statement CSV and auto-match against posted journal entries. Review, accept or reject matches before saving.</p>
+        <p className="text-xs text-slate-500 mt-1">Upload a bank statement CSV and auto-match it against everything in the books that went through the bank: journal vouchers, receipts, vendor payments, payouts and advances. Review, accept or reject matches before saving.</p>
       </div>
 
       {/* Upload */}
@@ -679,9 +713,9 @@ const BankReconciliation = ({
               {bankAccountOptions.map((n) => <option key={n} value={n}>{n}</option>)}
             </select>
           </label>
-          <label className="text-xs text-slate-600 flex items-center gap-1.5 cursor-pointer" title="Ignore JVs already marked reconciled so a re-uploaded statement can't double-match them.">
+          <label className="text-xs text-slate-600 flex items-center gap-1.5 cursor-pointer" title="Ignore entries already marked reconciled so a re-uploaded statement can't double-match them.">
             <input type="checkbox" checked={excludeReconciled} onChange={(e) => setExcludeReconciled(e.target.checked)} />
-            Hide already-reconciled JVs
+            Hide already-reconciled entries
           </label>
         </div>
         <textarea
@@ -877,7 +911,7 @@ const BankReconciliation = ({
                   <thead className="bg-slate-50 text-[11px] uppercase text-slate-500">
                     <tr>
                       <th className="px-3 py-2 text-left">Bank Row</th>
-                      <th className="px-3 py-2 text-left">Matched JV</th>
+                      <th className="px-3 py-2 text-left">Matched entry</th>
                       <th className="px-3 py-2 text-right">Amount</th>
                       <th className="px-3 py-2 text-center">Confidence</th>
                       <th className="px-3 py-2 text-left">Reason</th>
@@ -953,7 +987,7 @@ const BankReconciliation = ({
                       <th className="px-3 py-2 text-left">Ref</th>
                       <th className="px-3 py-2 text-right">Amount</th>
                       <th className="px-3 py-2 text-center">Direction</th>
-                      <th className="px-3 py-2 text-left">Match to JV</th>
+                      <th className="px-3 py-2 text-left">Match to entry</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -995,7 +1029,7 @@ const BankReconciliation = ({
                                   </button>
                                 ) : null}
                                 {!hasCands && !reconciled && !(canEdit && onBookRow) && (
-                                  <span className="text-[10px] text-slate-400">No candidate JV</span>
+                                  <span className="text-[10px] text-slate-400">No candidate entry</span>
                                 )}
                               </div>
                             </td>
@@ -1042,7 +1076,7 @@ const BankReconciliation = ({
                   </thead>
                   <tbody>
                     {result.unmatchedJVs.length === 0 && (
-                      <tr><td colSpan={4} className="px-3 py-6 text-center text-xs text-slate-400">No unmatched bank-related JVs in the window.</td></tr>
+                      <tr><td colSpan={4} className="px-3 py-6 text-center text-xs text-slate-400">No unmatched bank entries in the books.</td></tr>
                     )}
                     {result.unmatchedJVs.map((je) => {
                       const amt = (je.entries || []).reduce((s, e) => s + (e.amount || 0), 0);

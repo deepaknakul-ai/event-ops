@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useCallback } from 'react';
 import { promptDialog } from '../utils/dialog';
+import { shiftTimesError } from '../utils/shiftApproval';
 import { UserCheck, Clock, MapPin, CalendarDays, FileText, AlertTriangle, CheckCircle } from 'lucide-react';
 import { addDoc, updateDoc, doc, collection } from 'firebase/firestore';
 import { getLogHours, getDistance, calculateLeaveBalance, getHourlyRateForDate, splitLeavePaidUnpaid, dailyLeaveRate, formatCurrency } from '../utils/helpers';
@@ -190,6 +191,8 @@ const HRPortal = ({ employees = [], timeLogs = [], hrLeaves = [], shiftRequests 
   const handleShiftSubmit = async () => {
     const { startTime, endTime, location, reason } = shiftForm;
     if (!startTime || !endTime || !reason) return addToast('All fields required', 'error');
+    const timesError = shiftTimesError({ startTime, endTime });
+    if (timesError) return addToast(timesError, 'error');
     try {
       const data = { employeeId: currentEmpId, startTime, endTime, location, reason, status: 'Pending', created_at: new Date().toISOString() };
       const ref = await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'shiftRequests'), data);

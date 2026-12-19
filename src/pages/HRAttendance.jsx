@@ -1,10 +1,12 @@
 import React, { useState, useMemo, useCallback } from 'react';
 import { confirmDialog, promptDialog } from '../utils/dialog';
 import { Clock, Search, Filter, Users, MapPin, AlertTriangle, CheckCircle, XCircle, MessageSquare, Trash2, Plus, Edit2 } from 'lucide-react';
-import { doc, addDoc, updateDoc, deleteDoc, collection } from 'firebase/firestore';
+import { doc, addDoc, updateDoc, deleteDoc, collection, runTransaction } from 'firebase/firestore';
 import { getLogHours } from '../utils/helpers';
 import { SHIFT_REQUEST_STATUSES, HR_STATUS_COLORS } from '../utils/constants';
 import { can } from '../utils/permissions';
+import { useSingleFlight } from '../utils/useSingleFlight';
+import { shiftTimesError, planShiftApproval } from '../utils/shiftApproval';
 
 const TABS = ['Attendance Log', 'Shift Requests', 'Penalties'];
 
@@ -116,6 +118,8 @@ const HRAttendance = ({ employees = [], timeLogs = [], shiftRequests = [], penal
   const handleSaveShift = async () => {
     const { employeeId, startTime, endTime, reason } = shiftForm;
     if (!employeeId || !startTime || !endTime || !reason) return addToast('All fields required', 'error');
+    const timesError = shiftTimesError({ startTime, endTime });
+    if (timesError) return addToast(timesError, 'error');
     try {
       const data = { ...shiftForm, status: 'Pending', created_at: new Date().toISOString() };
       if (editShift) {
@@ -130,39 +134,52 @@ const HRAttendance = ({ employees = [], timeLogs = [], shiftRequests = [], penal
     } catch (e) { console.error(e); addToast('Error saving shift request', 'error'); }
   };
 
-  const handleShiftAction = async (sr, action, clarification) => {
+  // One action at a time (a second click must not approve twice).
+  const [actingOnShift, runShiftAction] = useSingleFlight();
+  const handleShiftAction = (sr, action, clarification) => runShiftAction(() => actOnShift(sr, action, clarification));
+  const actOnShift = async (sr, action, clarification) => {
     if (!can(role, 'hr_shifts', 'approve')) return addToast('Access denied.', 'error');
+    const srRef = doc(db, 'artifacts', appId, 'public', 'data', 'shiftRequests', sr.id);
+    const logRef = (id) => doc(db, 'artifacts', appId, 'public', 'data', 'timeLogs', id);
     try {
-      const update = { status: action, reviewedBy: currentEmpId, reviewedAt: new Date().toISOString() };
+      const now = new Date().toISOString();
+      const update = { status: action, reviewedBy: currentEmpId, reviewedAt: now };
       if (action === 'Clarification' && clarification) update.adminClarification = clarification;
-      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'shiftRequests', sr.id), update);
-      // On approval (from a not-yet-approved request), record the attendance as a
-      // timeLog tagged source:'SR' so it's distinguishable in every attendance view.
-      if (action === 'Approved' && sr.status !== 'Approved') {
-        const now = new Date().toISOString();
-        await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'timeLogs'), {
-          employeeId: sr.employeeId,
-          checkIn: sr.startTime,
-          checkOut: sr.endTime || null,
-          location: sr.location || 'HQ',
-          project_id: sr.project_id || null,
-          project_name: sr.project_name || null,
-          geofenceVerified: null,
-          geoPenaltyMinutes: 0,
-          autoClosed: false,
-          lateMinutes: 0,
-          gpsCheckIn: null,
-          gpsCheckOut: null,
-          source: 'SR',
-          sourceShiftRequestId: sr.id,
-          created_at: now,
-          adminAdjustedBy: currentEmpId,
-          adminAdjustedAt: now,
-        });
+      if (action !== 'Approved') {
+        await updateDoc(srRef, update);
+        logAction('shiftRequests', action.toLowerCase(), sr.id, update, `Shift request ${action}`);
+        addToast(`Request ${action}`, 'success');
+        return;
       }
-      logAction('shiftRequests', action.toLowerCase(), sr.id, update, `Shift request ${action}`);
-      addToast(action === 'Approved' ? 'Approved — attendance recorded (SR)' : `Request ${action}`, 'success');
-    } catch (e) { console.error(e); addToast('Error', 'error'); }
+
+      // Approval records the attendance (source 'SR'). A request corrects "a
+      // missed or wrong attendance", so when the employee already has a record
+      // for that time it is CORRECTED, not added to: adding a second record
+      // paid the same day twice.
+      const timesError = shiftTimesError(sr);
+      if (timesError) return addToast(`Cannot approve: ${timesError}`, 'error');
+      const plan = planShiftApproval(sr, timeLogs, { now, by: currentEmpId });
+      if (plan.question && !await confirmDialog(plan.question)) return;
+      if (plan.update) update.correctedLogId = plan.update.id;
+
+      // The status change and the attendance write go together, and only if the
+      // request is not approved already, so approving twice writes once.
+      const done = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(srRef);
+        if (!snap.exists()) throw new Error('This request no longer exists.');
+        if (snap.data().status === 'Approved') return false;
+        tx.update(srRef, update);
+        if (plan.update) tx.update(logRef(plan.update.id), plan.update.data);
+        if (plan.create) tx.set(logRef(plan.create.id), plan.create.data);
+        plan.remove.forEach((l) => tx.delete(logRef(l.id)));
+        return true;
+      });
+      if (!done) return addToast('This request is already approved.', 'info');
+      logAction('shiftRequests', 'approved', sr.id, update, 'Shift request Approved');
+      if (plan.update) logAction('timeLogs', 'update', plan.update.id, plan.update.data, 'Attendance corrected by shift request');
+      plan.remove.forEach((l) => logAction('timeLogs', 'delete', l.id, l, 'Overlapping attendance removed by shift request'));
+      addToast(plan.update ? 'Approved — existing attendance corrected (SR)' : 'Approved — attendance recorded (SR)', 'success');
+    } catch (e) { console.error(e); addToast('Could not save: ' + (e?.message || 'error'), 'error'); }
   };
 
   // ── Tab 2: Penalties ──────────────────────────────────────────────────────
@@ -357,8 +374,8 @@ const HRAttendance = ({ employees = [], timeLogs = [], shiftRequests = [], penal
                   <span className={`text-xs font-semibold px-2 py-1 rounded ${sr.status === 'Approved' ? 'bg-green-200 text-green-800' : sr.status === 'Rejected' ? 'bg-red-200 text-red-800' : sr.status === 'Clarification' ? 'bg-purple-200 text-purple-800' : 'bg-amber-200 text-amber-800'}`}>{sr.status}</span>
                   {sr.status === 'Pending' && can(role, 'hr_shifts', 'approve') && (
                     <>
-                      <button onClick={() => handleShiftAction(sr, 'Approved')} className="text-green-600 hover:text-green-800" title="Approve"><CheckCircle size={18} /></button>
-                      <button onClick={() => handleShiftAction(sr, 'Rejected')} className="text-red-600 hover:text-red-800" title="Reject"><XCircle size={18} /></button>
+                      <button onClick={() => handleShiftAction(sr, 'Approved')} disabled={actingOnShift} className="text-green-600 hover:text-green-800 disabled:opacity-40" title="Approve"><CheckCircle size={18} /></button>
+                      <button onClick={() => handleShiftAction(sr, 'Rejected')} disabled={actingOnShift} className="text-red-600 hover:text-red-800 disabled:opacity-40" title="Reject"><XCircle size={18} /></button>
                       <button onClick={async () => { const c = await promptDialog('Enter clarification message:'); if (c) handleShiftAction(sr, 'Clarification', c); }} className="text-purple-600 hover:text-purple-800" title="Ask Clarification"><MessageSquare size={18} /></button>
                     </>
                   )}

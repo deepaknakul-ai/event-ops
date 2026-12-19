@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { confirmDialog, promptDialog } from '../utils/dialog';
+import { useSingleFlight } from '../utils/useSingleFlight';
 import { notify } from '../utils/toast';
 import { Link } from 'react-router-dom';
 import {
@@ -175,7 +176,11 @@ const Expenses = ({ expenses, projects, user, role, db, appId, advances = [], pa
 
   const removeBatchItem = (id) => setBatchList(batchList.filter(i => i.id !== id));
 
-  const handleSubmitBatch = async () => {
+  // One submit at a time. The duplicate check below reads the saved expenses
+  // first, so two overlapping submits both found nothing and both saved.
+  const [submittingBatch, runBatch] = useSingleFlight();
+  const handleSubmitBatch = () => runBatch(() => submitBatch());
+  const submitBatch = async () => {
     if (!can(role, 'expenses', 'create')) return notify('Access denied: insufficient permissions.', 'error');
     if (batchList.length === 0) return;
     // C-2 fix: every batched item's date must be in an unlocked FY.
@@ -863,7 +868,7 @@ const Expenses = ({ expenses, projects, user, role, db, appId, advances = [], pa
           <div className="rounded-xl bg-white p-6 shadow-sm border border-slate-200 flex flex-col h-full">
             <h3 className="mb-4 font-semibold text-slate-800 flex justify-between items-center"><span>Ready to Submit</span><span className="text-xs bg-slate-100 px-2 py-1 rounded">{batchList.length} items</span></h3>
             <div className="flex-1 overflow-y-auto space-y-2 mb-4 pr-1">{batchList.length === 0 && <div className="text-center text-slate-400 italic mt-10">No items added yet.</div>}{batchList.map(item => (<div key={item.id} className="flex justify-between items-start p-3 bg-slate-50 rounded border border-slate-100"><div><div className="font-medium text-slate-800">{item.category} - {formatCurrency(item.amount)}</div><div className="text-xs text-slate-500">{item.is_general ? 'General Ops' : projects.find(p=>p.id===item.project_id)?.project_name || 'Unknown Project'}</div>{item.remarks && <div className="text-xs text-slate-400 mt-1">"{item.remarks}"</div>}{item.proof_url && <div className="mt-1"><ProofBadge proof_url={item.proof_url} /></div>}</div><button onClick={() => removeBatchItem(item.id)} className="text-red-400 hover:text-red-600"><X size={16} /></button></div>))}</div>
-            <div className="border-t pt-4"><div className="flex justify-between mb-4 font-bold text-slate-800"><span>Total</span><span>{formatCurrency(batchList.reduce((s, i) => s + parseFloat(i.amount), 0))}</span></div><button onClick={handleSubmitBatch} disabled={batchList.length === 0} className={`w-full rounded py-3 font-medium text-white ${batchList.length > 0 ? 'bg-indigo-600 hover:bg-indigo-700' : 'bg-slate-300 cursor-not-allowed'}`}>Submit All Expenses</button></div>
+            <div className="border-t pt-4"><div className="flex justify-between mb-4 font-bold text-slate-800"><span>Total</span><span>{formatCurrency(batchList.reduce((s, i) => s + parseFloat(i.amount), 0))}</span></div><button onClick={handleSubmitBatch} disabled={batchList.length === 0 || submittingBatch} className={`w-full rounded py-3 font-medium text-white ${batchList.length > 0 && !submittingBatch ? 'bg-indigo-600 hover:bg-indigo-700' : 'bg-slate-300 cursor-not-allowed'}`}>{submittingBatch ? 'Submitting…' : 'Submit All Expenses'}</button></div>
           </div>
         </div>
       )}

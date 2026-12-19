@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { confirmDialog } from '../utils/dialog';
+import { useSingleFlight } from '../utils/useSingleFlight';
 import { notify } from '../utils/toast';
 import {
   Plus, Edit, User, Key, Wallet, History, Camera, FileCheck, FileText, MapPin, Link2, Copy, ExternalLink, Printer, TrendingUp
@@ -200,7 +201,11 @@ const Employees = ({ employees, role, db, appId, advances = [], logAction }) => 
     });
   };
 
-  const submitAdvance = async () => {
+  // One save at a time: a second click while the first is still saving used to
+  // record the same advance twice.
+  const [savingAdvance, runAdvance] = useSingleFlight();
+  const submitAdvance = () => runAdvance(() => saveAdvance());
+  const saveAdvance = async () => {
     if (!can(role, 'finance', 'create')) return notify('Access denied: insufficient permissions.', 'error');
     if(!advanceForm.amount) return notify("Enter amount", 'error');
     try {
@@ -609,7 +614,7 @@ const Employees = ({ employees, role, db, appId, advances = [], logAction }) => 
             <div><label className="text-sm font-bold text-slate-700">Amount (INR)</label><input type="number" className="w-full rounded border border-slate-300 p-2 text-black" value={advanceForm.amount} onChange={e => setAdvanceForm({...advanceForm, amount: e.target.value})} /></div>
             <div><label className="text-sm font-bold text-slate-700">Date</label><input type="date" className="w-full rounded border border-slate-300 p-2 text-black" value={advanceForm.date} onChange={e => setAdvanceForm({...advanceForm, date: e.target.value})} /></div>
             <div><label className="text-sm font-bold text-slate-700">Remarks</label><input className="w-full rounded border border-slate-300 p-2 text-black" placeholder="Reason for advance..." value={advanceForm.remarks} onChange={e => setAdvanceForm({...advanceForm, remarks: e.target.value})} /></div>
-            <button onClick={submitAdvance} className="w-full rounded bg-emerald-600 text-white py-2 hover:bg-emerald-700">Record Advance</button>
+            <button onClick={submitAdvance} disabled={savingAdvance} className="w-full rounded bg-emerald-600 text-white py-2 hover:bg-emerald-700 disabled:opacity-50">{savingAdvance ? 'Saving…' : 'Record Advance'}</button>
          </div>
       </Modal>
       <Modal isOpen={isHistoryOpen} onClose={() => setIsHistoryOpen(false)} title={`Advance History: ${selectedEmp?.name}`}>

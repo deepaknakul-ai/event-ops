@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useCallback } from 'react';
+import { useSingleFlight } from '../utils/useSingleFlight';
 import { confirmDialog } from '../utils/dialog';
 import { DollarSign, Search, Download, FileText, CheckCircle, Clock, AlertTriangle, Users, Filter } from 'lucide-react';
 import { addDoc, updateDoc, doc, collection, deleteDoc } from 'firebase/firestore';
@@ -197,7 +198,13 @@ const HRPayroll = ({ employees = [], timeLogs = [], penalties = [], payroll = []
   }), [filtered]);
 
   // ── Generate payroll for one employee ──
-  const handleGenerate = async (row) => {
+  // One generate at a time. A new payroll record only gets its id back from the
+  // server after the save, so a second click (or Generate All pressed twice)
+  // used to create a second record for the same employee and month.
+  const [generating, runGenerate] = useSingleFlight();
+  const handleGenerate = (row) => runGenerate(() => generateOne(row));
+  const handleGenerateAll = () => runGenerate(() => generateAll());
+  const generateOne = async (row) => {
     if (!can(role, 'hr_payroll', 'generate')) return addToast('Access denied', 'error');
     try {
       const source = row.calculated || row;
@@ -237,7 +244,7 @@ const HRPayroll = ({ employees = [], timeLogs = [], penalties = [], payroll = []
   };
 
   // ── Generate All ──
-  const handleGenerateAll = async () => {
+  const generateAll = async () => {
     if (!can(role, 'hr_payroll', 'generate')) return addToast('Access denied', 'error');
     if (!await confirmDialog(`Generate payroll for all ${activeEmployees.length} employees for ${MONTHS[selectedMonth - 1]} ${selectedYear}?`)) return;
     let count = 0;
@@ -499,7 +506,7 @@ const HRPayroll = ({ employees = [], timeLogs = [], penalties = [], payroll = []
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {can(role, 'hr_payroll', 'generate') && (
-            <button onClick={handleGenerateAll} className="flex items-center gap-1.5 px-3 py-2 bg-indigo-600 text-white rounded-lg text-xs font-bold hover:bg-indigo-700 transition-colors">
+            <button onClick={handleGenerateAll} disabled={generating} className="flex items-center gap-1.5 px-3 py-2 bg-indigo-600 text-white rounded-lg text-xs font-bold hover:bg-indigo-700 transition-colors disabled:opacity-50">
               <Users size={14} /> Generate All
             </button>
           )}
@@ -597,7 +604,7 @@ const HRPayroll = ({ employees = [], timeLogs = [], penalties = [], payroll = []
                 <td className="p-3 text-center">
                   <div className="flex items-center justify-center gap-1">
                     {can(role, 'hr_payroll', 'generate') && (
-                      <button onClick={() => handleGenerate(row)} title="Generate / Recalculate" className="p-1.5 rounded-lg hover:bg-indigo-50 text-indigo-600 transition-colors">
+                      <button onClick={() => handleGenerate(row)} disabled={generating} title="Generate / Recalculate" className="p-1.5 rounded-lg hover:bg-indigo-50 text-indigo-600 transition-colors disabled:opacity-50">
                         <Clock size={14} />
                       </button>
                     )}

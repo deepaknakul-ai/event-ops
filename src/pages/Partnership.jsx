@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { useSingleFlight } from '../utils/useSingleFlight';
 import { doc, setDoc, updateDoc, deleteDoc, addDoc, collection } from 'firebase/firestore';
 import {
   Users, ShieldCheck, Vote, PieChart, Plus, CheckCircle2, XCircle,
@@ -314,7 +315,10 @@ const Partnership = ({
 
   // ── Drawings (admin/accountant post the voucher; partner is not data entry) ─
   const [dForm, setDForm] = useState({ partnerId: '', amount: '', mode: 'Bank', date: new Date().toISOString().split('T')[0], narration: '' });
-  const recordDrawing = async () => {
+  // One save at a time: a second click used to post the same drawing twice.
+  const [savingDrawing, runDrawing] = useSingleFlight();
+  const recordDrawing = () => runDrawing(() => saveDrawing());
+  const saveDrawing = async () => {
     if (!can(role, 'finance', 'create')) return addToast('Only Admin/Accountant can post a drawing voucher.', 'error');
     const p = partnership?.partners?.[dForm.partnerId];
     if (!p) return addToast('Pick the partner.', 'error');
@@ -741,7 +745,7 @@ const Partnership = ({
           </div>
           <div><label className="text-xs font-bold text-slate-700">Narration</label>
             <input className="w-full rounded border border-slate-300 p-2 text-sm text-black" value={dForm.narration} onChange={e => setDForm(f => ({ ...f, narration: e.target.value }))} placeholder="optional" /></div>
-          <button onClick={recordDrawing} className="w-full rounded-lg bg-indigo-600 py-2.5 text-sm font-bold text-white hover:bg-indigo-700">Post Drawing</button>
+          <button onClick={recordDrawing} disabled={savingDrawing} className="w-full rounded-lg bg-indigo-600 py-2.5 text-sm font-bold text-white hover:bg-indigo-700 disabled:opacity-50">{savingDrawing ? 'Posting…' : 'Post Drawing'}</button>
         </div>
       </Modal>
     </div>
