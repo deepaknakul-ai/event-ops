@@ -61,6 +61,7 @@ import { aiAvailable, aiAnswerQuery } from '../utils/aiParse';
 import AiInsightsPanel from '../components/accounting/AiInsightsPanel';
 import { enqueueDraft, flushQueue, queueSize } from '../utils/offlineDraftQueue';
 import { exportReport as exportReportImpl, exportGstToExcel as exportGstToExcelImpl, exportGstrJson as exportGstrJsonImpl, exportAiEntries as exportAiEntriesImpl } from '../utils/accountingExports';
+import { getGstPeriodOptions, inGstPeriod, gstReturnPeriod, gstPeriodLabel } from '../utils/gstPeriod';
 
 const TABS = [
   // ── Money Overview (layman-friendly first) ──
@@ -735,6 +736,11 @@ const Accounting = ({
   const [orgGstin, setOrgGstin] = useState('');
   const [orgName, setOrgName] = useState('');
   const [gstSubTab, setGstSubTab] = useState('gstr1');
+  // GST return period: one month or quarter of the selected year ('' = whole year).
+  // Kept with the year it belongs to, so changing the year goes back to "whole year".
+  const [gstPeriodState, setGstPeriodState] = useState({ fy: '', period: '' });
+  const gstPeriod = gstPeriodState.fy === fyFilter ? gstPeriodState.period : '';
+  const setGstPeriod = (period) => setGstPeriodState({ fy: fyFilter, period });
   // AI escalation flag for the chat (non-secret mirror doc; the API key itself
   // lives in settings/ai which no client can read).
   const [aiEnabled, setAiEnabled] = useState(false);
@@ -758,7 +764,7 @@ const Accounting = ({
     const inFY = (dateStr) => {
       if (!dateStr) return false;
       if (fyFilter === 'all') return true;
-      return getFYFromDate(dateStr) === fyFilter;
+      return getFYFromDate(dateStr) === fyFilter && inGstPeriod(dateStr, gstPeriod);
     };
     const clientById = {};
     clients.forEach((c) => { clientById[c.id] = c; });
@@ -848,7 +854,8 @@ const Accounting = ({
     // 'Input GST Credit', and now credit Input CGST/SGST or Input IGST.
     const INPUT_GST_HEADS = new Set(['Input GST Credit', 'Input CGST', 'Input SGST', 'Input IGST']);
     const gstNotes = (manualJournalEntries || [])
-      .filter((r) => (r.source === 'credit_note' || r.source === 'debit_note') && r.status !== 'cancelled' && inFY(r.date))
+      // A reversed note is no longer in force (its reversal is a separate voucher).
+      .filter((r) => (r.source === 'credit_note' || r.source === 'debit_note') && r.status !== 'cancelled' && !r.reversed && inFY(r.date))
       .map((r) => {
         const isCN = r.source === 'credit_note';
         const legs = Array.isArray(r.entries) ? r.entries : [];
@@ -864,12 +871,24 @@ const Accounting = ({
         const partyAcc = legs.map((e) => e.debitAccount).concat(legs.map((e) => e.creditAccount)).find((a) => a && a.startsWith('Party: '));
         const partyName = r.party_name || (partyAcc || '').replace('Party: ', '');
         const partyDoc = (clients || []).find((c) => c && c.name === partyName);
-        const partyGstin = r.party_gstin_at_issue || partyDoc?.gstin || '';
-        // Stored classification wins — it is what the tax was POSTED on.
+        // A credit note follows the invoice it corrects: the same GSTIN, place of
+        // supply and tax head. A client can have several GSTINs, and the party's main
+        // one is not always the one that was billed. (Any year: a note is often
+        // raised in a later period than its invoice.)
+        const original = isCN && r.original_invoice
+          ? taxInvoices.find((inv) => inv.invoice_no === r.original_invoice && isActiveTaxInvoice(inv.status))
+          : null;
+        // Same GSTIN the invoice row itself is reported under (see gstr1 above).
+        const partyGstin = original
+          ? (original.bill_to_gstin_at_issue || original.sale_company_gstin || clientById[original.client_id]?.gstin || '')
+          : (r.party_gstin_at_issue || partyDoc?.gstin || '');
+        // Otherwise the stored classification wins — it is what the tax was POSTED on.
         const stored = String(r.supply_type || '').toLowerCase();
-        const supplyType = (stored === 'intra' || stored === 'inter')
-          ? stored
-          : resolvePurchaseSupplyType(undefined, orgGstin, partyGstin);
+        const supplyType = original?.supply_type
+          ? (original.supply_type === 'IGST' ? 'inter' : 'intra')
+          : (stored === 'intra' || stored === 'inter')
+            ? stored
+            : resolvePurchaseSupplyType(undefined, orgGstin, partyGstin);
         const isIntra = supplyType === 'intra';
         const half = Math.round((gst / 2) * 100) / 100;
         return {
@@ -880,8 +899,11 @@ const Accounting = ({
           partyName,
           partyGstin,
           registered: !!partyGstin,
-          placeOfSupply: r.place_of_supply || (partyGstin || orgGstin || '').substring(0, 2),
+          placeOfSupply: String(original?.place_of_supply || '').substring(0, 2) || r.place_of_supply || (partyGstin || orgGstin || '').substring(0, 2),
           originalInvoice: r.original_invoice || '',
+          originalInvoiceTotal: original ? parseFloat(original.final_amount || original.computed_total || 0) || 0 : 0,
+          originalInvoiceDate: original?.invoice_date || '',
+          originalBreakup: Array.isArray(original?.gst_breakup) ? original.gst_breakup : null,
           supplyType: isIntra ? 'Intra-State' : 'Inter-State',
           taxable,
           gst,
@@ -960,13 +982,13 @@ const Accounting = ({
     const hsnSummary = Object.values(hsnMap).sort((a, b) => a.hsn.localeCompare(b.hsn));
 
     return { gstr1, gstr2, gstr3b, hsnSummary, gstNotes };
-  }, [taxInvoices, purchaseInvoices, projects, clients, fyFilter, orgGstin, manualJournalEntries]);
+  }, [taxInvoices, purchaseInvoices, projects, clients, fyFilter, gstPeriod, orgGstin, manualJournalEntries]);
 
   // ── Excel Export ──
-  const exportGstToExcel = (reportType) => exportGstToExcelImpl(reportType, { fyFilter, gstData, addToast });
+  const exportGstToExcel = (reportType) => exportGstToExcelImpl(reportType, { fyFilter, gstData, addToast, period: gstPeriod });
 
   // GSTR-1 / GSTR-3B JSON export — best-effort GSTN-spec JSON for portal upload.
-  const exportGstrJson = (kind) => exportGstrJsonImpl(kind, { fyFilter, gstData, orgGstin, addToast });
+  const exportGstrJson = (kind) => exportGstrJsonImpl(kind, { gstData, orgGstin, addToast, period: gstPeriod });
 
   const addAccount = async () => {
     if (!canEditFinance) return addToast('Access denied.', 'error');
@@ -4116,7 +4138,18 @@ const Accounting = ({
                 </button>
               ))}
             </div>
-            <div className="flex gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <label htmlFor="gst-period" className="text-xs font-semibold text-slate-600">Return period</label>
+              <select id="gst-period" value={gstPeriod} onChange={(e) => setGstPeriod(e.target.value)} disabled={fyFilter === 'all'}
+                className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-800 disabled:bg-slate-100 disabled:text-slate-400">
+                <option value="">Whole year</option>
+                <optgroup label="Month">
+                  {getGstPeriodOptions(fyFilter).filter(p => p.kind === 'month').map(p => <option key={p.value} value={p.value}>{p.label}</option>)}
+                </optgroup>
+                <optgroup label="Quarter">
+                  {getGstPeriodOptions(fyFilter).filter(p => p.kind === 'quarter').map(p => <option key={p.value} value={p.value}>{p.label}</option>)}
+                </optgroup>
+              </select>
               <button onClick={() => exportGstToExcel(gstSubTab)} className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
                 <Download size={12} /> Export Current
               </button>
@@ -4132,6 +4165,11 @@ const Accounting = ({
             </div>
           </div>
 
+          {!gstReturnPeriod(gstPeriod) && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+              Showing {fyFilter === 'all' ? 'all years' : 'the whole year'}. To file a return or download a GSTR JSON file, {fyFilter === 'all' ? 'choose a financial year, then ' : ''}choose its month or quarter under Return period.
+            </div>
+          )}
           {orgGstin && (
             <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
               Your GSTIN: <span className="font-mono font-semibold text-slate-800">{orgGstin}</span>
@@ -4144,7 +4182,7 @@ const Accounting = ({
           {gstSubTab === 'gstr1' && (
             <div className="space-y-3">
               <div className="rounded-xl border border-green-200 bg-green-50 p-3 text-sm text-green-800">
-                <strong>GSTR-1 — Outward Supplies (Sales)</strong>: All invoiced sales with client GSTIN and GST breakup. Use this data to file your GSTR-1 return.
+                <strong>GSTR-1 — Outward Supplies (Sales)</strong>: Invoiced sales and credit notes for {gstPeriodLabel(gstPeriod).toLowerCase()}, with client GSTIN and GST breakup.
               </div>
               <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
                 <div className="overflow-x-auto">
@@ -4187,9 +4225,9 @@ const Accounting = ({
                         <tr>
                           <td colSpan={5} className="px-3 py-2 text-right">Total ({gstData.gstr1.length} invoices)</td>
                           <td className="px-3 py-2 text-right font-mono">{formatCurrency(gstData.gstr1.reduce((s, r) => s + r.taxable, 0))}</td>
-                          <td className="px-3 py-2 text-right font-mono text-blue-700">{formatCurrency(gstData.gstr3b.outputCgst)}</td>
-                          <td className="px-3 py-2 text-right font-mono text-blue-700">{formatCurrency(gstData.gstr3b.outputSgst)}</td>
-                          <td className="px-3 py-2 text-right font-mono text-purple-700">{formatCurrency(gstData.gstr3b.outputIgst)}</td>
+                          <td className="px-3 py-2 text-right font-mono text-blue-700">{formatCurrency(gstData.gstr1.reduce((s, r) => s + r.cgst, 0))}</td>
+                          <td className="px-3 py-2 text-right font-mono text-blue-700">{formatCurrency(gstData.gstr1.reduce((s, r) => s + r.sgst, 0))}</td>
+                          <td className="px-3 py-2 text-right font-mono text-purple-700">{formatCurrency(gstData.gstr1.reduce((s, r) => s + r.igst, 0))}</td>
                           <td className="px-3 py-2 text-right font-mono font-bold">{formatCurrency(gstData.gstr1.reduce((s, r) => s + r.total, 0))}</td>
                         </tr>
                       </tfoot>
@@ -4197,6 +4235,53 @@ const Accounting = ({
                   </table>
                 </div>
               </div>
+              {gstData.gstNotes.some(n => n.kind === 'credit_note') && (() => {
+                const notes = gstData.gstNotes.filter(n => n.kind === 'credit_note');
+                const sum = (rows, key) => rows.reduce((s, r) => s + r[key], 0);
+                return (
+                  <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+                    <div className="border-b border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700">Credit notes issued to clients (reduce your output tax)</div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm">
+                        <thead className="bg-slate-50 text-xs uppercase text-slate-500">
+                          <tr>
+                            <th className="px-3 py-2 text-left">Date</th><th className="px-3 py-2 text-left">Note No</th><th className="px-3 py-2 text-left">Client</th>
+                            <th className="px-3 py-2 text-left">GSTIN</th><th className="px-3 py-2 text-left">Against Invoice</th>
+                            <th className="px-3 py-2 text-right">Taxable</th><th className="px-3 py-2 text-right">CGST</th><th className="px-3 py-2 text-right">SGST</th>
+                            <th className="px-3 py-2 text-right">IGST</th><th className="px-3 py-2 text-right">Total</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {notes.map((n) => (
+                            <tr key={n.id} className="hover:bg-slate-50">
+                              <td className="px-3 py-2">{n.date || '-'}</td>
+                              <td className="px-3 py-2 font-mono text-xs font-semibold">{n.noteNo}</td>
+                              <td className="px-3 py-2">{n.partyName}</td>
+                              <td className="px-3 py-2 font-mono text-xs">{n.partyGstin || <span className="text-orange-500">Unregistered</span>}</td>
+                              <td className="px-3 py-2 font-mono text-xs">{n.originalInvoice || '-'}</td>
+                              <td className="px-3 py-2 text-right font-mono">{formatCurrency(n.taxable)}</td>
+                              <td className="px-3 py-2 text-right font-mono text-blue-700">{n.cgst ? formatCurrency(n.cgst) : '-'}</td>
+                              <td className="px-3 py-2 text-right font-mono text-blue-700">{n.sgst ? formatCurrency(n.sgst) : '-'}</td>
+                              <td className="px-3 py-2 text-right font-mono text-purple-700">{n.igst ? formatCurrency(n.igst) : '-'}</td>
+                              <td className="px-3 py-2 text-right font-mono font-bold">{formatCurrency(n.total)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                        <tfoot className="bg-slate-100 font-semibold text-sm">
+                          <tr>
+                            <td colSpan={5} className="px-3 py-2 text-right">Total ({notes.length} notes)</td>
+                            {['taxable', 'cgst', 'sgst', 'igst', 'total'].map(k => <td key={k} className="px-3 py-2 text-right font-mono">{formatCurrency(sum(notes, k))}</td>)}
+                          </tr>
+                          <tr>
+                            <td colSpan={5} className="px-3 py-2 text-right">Sales less credit notes</td>
+                            {['taxable', 'cgst', 'sgst', 'igst', 'total'].map(k => <td key={k} className="px-3 py-2 text-right font-mono">{formatCurrency(sum(gstData.gstr1, k) - sum(notes, k))}</td>)}
+                          </tr>
+                        </tfoot>
+                      </table>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           )}
 
@@ -4251,9 +4336,9 @@ const Accounting = ({
                         <tr>
                           <td colSpan={6} className="px-3 py-2 text-right">Total ({gstData.gstr2.length} invoices)</td>
                           <td className="px-3 py-2 text-right font-mono">{formatCurrency(gstData.gstr2.reduce((s, r) => s + r.taxable, 0))}</td>
-                          <td className="px-3 py-2 text-right font-mono text-blue-700">{formatCurrency(gstData.gstr3b.inputCgst)}</td>
-                          <td className="px-3 py-2 text-right font-mono text-blue-700">{formatCurrency(gstData.gstr3b.inputSgst)}</td>
-                          <td className="px-3 py-2 text-right font-mono text-purple-700">{formatCurrency(gstData.gstr3b.inputIgst)}</td>
+                          <td className="px-3 py-2 text-right font-mono text-blue-700">{formatCurrency(gstData.gstr2.reduce((s, r) => s + r.cgst, 0))}</td>
+                          <td className="px-3 py-2 text-right font-mono text-blue-700">{formatCurrency(gstData.gstr2.reduce((s, r) => s + r.sgst, 0))}</td>
+                          <td className="px-3 py-2 text-right font-mono text-purple-700">{formatCurrency(gstData.gstr2.reduce((s, r) => s + r.igst, 0))}</td>
                           <td className="px-3 py-2 text-right font-mono font-bold">{formatCurrency(gstData.gstr2.reduce((s, r) => s + r.total, 0))}</td>
                         </tr>
                       </tfoot>
@@ -4261,6 +4346,53 @@ const Accounting = ({
                   </table>
                 </div>
               </div>
+              {gstData.gstNotes.some(n => n.kind === 'debit_note') && (() => {
+                const notes = gstData.gstNotes.filter(n => n.kind === 'debit_note');
+                const sum = (rows, key) => rows.reduce((s, r) => s + r[key], 0);
+                return (
+                  <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+                    <div className="border-b border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700">Debit notes raised on vendors (reduce your input tax credit)</div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm">
+                        <thead className="bg-slate-50 text-xs uppercase text-slate-500">
+                          <tr>
+                            <th className="px-3 py-2 text-left">Date</th><th className="px-3 py-2 text-left">Note No</th><th className="px-3 py-2 text-left">Vendor</th>
+                            <th className="px-3 py-2 text-left">GSTIN</th><th className="px-3 py-2 text-left">Against Invoice</th>
+                            <th className="px-3 py-2 text-right">Taxable</th><th className="px-3 py-2 text-right">CGST</th><th className="px-3 py-2 text-right">SGST</th>
+                            <th className="px-3 py-2 text-right">IGST</th><th className="px-3 py-2 text-right">Total</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {notes.map((n) => (
+                            <tr key={n.id} className="hover:bg-slate-50">
+                              <td className="px-3 py-2">{n.date || '-'}</td>
+                              <td className="px-3 py-2 font-mono text-xs font-semibold">{n.noteNo}</td>
+                              <td className="px-3 py-2">{n.partyName}</td>
+                              <td className="px-3 py-2 font-mono text-xs">{n.partyGstin || <span className="text-orange-500">Unregistered</span>}</td>
+                              <td className="px-3 py-2 font-mono text-xs">{n.originalInvoice || '-'}</td>
+                              <td className="px-3 py-2 text-right font-mono">{formatCurrency(n.taxable)}</td>
+                              <td className="px-3 py-2 text-right font-mono text-blue-700">{n.cgst ? formatCurrency(n.cgst) : '-'}</td>
+                              <td className="px-3 py-2 text-right font-mono text-blue-700">{n.sgst ? formatCurrency(n.sgst) : '-'}</td>
+                              <td className="px-3 py-2 text-right font-mono text-purple-700">{n.igst ? formatCurrency(n.igst) : '-'}</td>
+                              <td className="px-3 py-2 text-right font-mono font-bold">{formatCurrency(n.total)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                        <tfoot className="bg-slate-100 font-semibold text-sm">
+                          <tr>
+                            <td colSpan={5} className="px-3 py-2 text-right">Total ({notes.length} notes)</td>
+                            {['taxable', 'cgst', 'sgst', 'igst', 'total'].map(k => <td key={k} className="px-3 py-2 text-right font-mono">{formatCurrency(sum(notes, k))}</td>)}
+                          </tr>
+                          <tr>
+                            <td colSpan={5} className="px-3 py-2 text-right">Purchases less debit notes</td>
+                            {['taxable', 'cgst', 'sgst', 'igst', 'total'].map(k => <td key={k} className="px-3 py-2 text-right font-mono">{formatCurrency(sum(gstData.gstr2, k) - sum(notes, k))}</td>)}
+                          </tr>
+                        </tfoot>
+                      </table>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           )}
 

@@ -46,7 +46,9 @@ const {
   selectVendorProjectPOs,
   projectSharedReimbursables,
   groupClientSharedExpenses,
+  pickLedgerFields,
 } = require('./ledger-project');
+const { resolvePaymentTarget } = require('./payment-reference.cjs');
 const {
   createCodec,
   isValidCollectionName,
@@ -63,6 +65,7 @@ const {
   buildClientInvoiceList,
   summariseClientBilling,
 } = require('./client-billing.cjs');
+const { planClientReminder, buildReminderEmail, activeJournalDocs } = require('./reminders.cjs');
 
 admin.initializeApp();
 const db = admin.firestore();
@@ -1368,22 +1371,32 @@ exports.aiExtractInvoice = onCall(
 );
 
 // ── Overdue-invoice payment reminders ───────────────────────────────────────
-// Consolidated per-client reminder using persisted tax_invoice amounts and
-// payments (billed − received). Deduped to at most once per client per 7 days.
+// One reminder per client, naming only invoices that still have a balance after
+// everything credited to the client (payments, TDS, credit notes, journal receipts,
+// credit opening balance) and that are past their due date by the configured days.
+// See reminders.cjs. Deduped to at most once per client per 7 days.
 async function processDueReminders(appId, today) {
   let cfg;
   try { cfg = await readCommunicationConfig(appId); } catch { return { skipped: 'no-config' }; }
   if (!cfg.reminders_enabled) return { skipped: 'disabled' };
   const overdueDays = Number(cfg.reminder_overdue_days) || 7;
-  const cutoff = new Date(today); cutoff.setDate(cutoff.getDate() - overdueDays);
 
-  const [invSnap, paySnap, cliSnap, orgSnap, projSnap] = await Promise.all([
+  const [invSnap, paySnap, cliSnap, orgSnap, projSnap, jeSnap, paSnap, obSnap] = await Promise.all([
     db.collection(`artifacts/${appId}/public/data/tax_invoices`).get(),
     db.collection(`artifacts/${appId}/public/data/payments`).get(),
     db.collection(`artifacts/${appId}/public/data/clients`).get(),
     db.doc(`artifacts/${appId}/public/data/settings/organization`).get().catch(() => null),
     db.collection(`artifacts/${appId}/public/data/projects`).get(),
+    // The party's journal legs and opening balance, as the ledger and portal use.
+    // No fallback if these fail: without them every client settled partly by TDS, a
+    // credit note or a journal receipt would be chased. Better to send nothing today.
+    db.collection(`artifacts/${appId}/public/data/journal_entries`).get(),
+    db.collection(`artifacts/${appId}/public/data/party_accounts`).get().catch(() => ({ docs: [] })),
+    db.collection(`artifacts/${appId}/public/data/opening_balances`).get(),
   ]);
+  const journalDocs = activeJournalDocs(jeSnap.docs.map((d) => ({ id: d.id, ...d.data() })));
+  const partyAccounts = {}; paSnap.docs.forEach((d) => { partyAccounts[d.id] = d.data(); });
+  const openingDocs = {}; obSnap.docs.forEach((d) => { openingDocs[d.id] = d.data(); });
   const org = (orgSnap && orgSnap.exists) ? orgSnap.data() : {};
   const invoices = invSnap.docs.map((d) => ({ id: d.id, ...d.data() })).filter((i) => isActiveTaxInvoice(i.status));
   const clients = {}; cliSnap.forEach((d) => { clients[d.id] = d.data(); });
@@ -1402,6 +1415,18 @@ async function processDueReminders(appId, today) {
     return acc;
   }, {});
 
+  let skippedNotDue = 0;
+  const paymentsByClient = {};
+  paySnap.forEach((d) => {
+    const p = d.data();
+    if (p.client_id) (paymentsByClient[p.client_id] = paymentsByClient[p.client_id] || []).push({ amount: Number(p.amount || 0), invoice_no: p.invoice_no || '' });
+  });
+  // Due dates: from the invoice document, or from the project for an invoice that
+  // exists only as a number stamped on its projects.
+  const dueByInvoiceNo = {};
+  allProjects.forEach((p) => { if (p.invoice_no && p.invoice_due_date) dueByInvoiceNo[p.invoice_no] = p.invoice_due_date; });
+  invoices.forEach((i) => { if (i.invoice_no && i.due_date) dueByInvoiceNo[i.invoice_no] = i.due_date; });
+
   const byClient = {};
   const clientIds = new Set([
     ...Object.keys(invoicesByClient),
@@ -1413,27 +1438,28 @@ async function processDueReminders(appId, today) {
       projects: allProjects,
       taxInvoices: invoicesByClient[cid] || [],
     });
-    // INVOICED only — deliberately NOT the ledger's full `billed`. A reminder names
-    // the invoices it is chasing, so every rupee it claims must be backed by one of
-    // them; delivered-but-un-invoiced work and outstanding reimbursables belong on
-    // the ledger, not in a demand for payment.
-    const billed = summariseClientBilling(rows, []).invoiced;
-    if (billed <= 0) return;
-    // An invoice is chaseable once its own date is older than the cutoff. Stamped
-    // invoices are grouped so a 33-project bulk invoice is listed once, not 33 times.
-    const overdue = buildClientInvoiceList(rows)
-      .filter((i) => { const d = i.date ? new Date(i.date) : null; return d && !isNaN(d.getTime()) && d < cutoff; })
-      .map((i) => ({ invoice_no: i.invoice_no, invoice_date: i.date, final_amount: i.amount }));
-    byClient[cid] = { billed, overdue };
+    // INVOICES only — deliberately not the ledger's un-invoiced work or outstanding
+    // reimbursables: a reminder names the invoices it is chasing, so every rupee it
+    // claims must be backed by one of them. Stamped invoices are grouped so a
+    // 33-project bulk invoice is listed once, not 33 times.
+    const list = buildClientInvoiceList(rows)
+      .map((i) => ({ invoice_no: i.invoice_no, date: i.date, amount: i.amount, due_date: dueByInvoiceNo[i.invoice_no] || '' }));
+    if (!list.length) return;
+    const plan = planClientReminder({
+      invoices: list,
+      payments: paymentsByClient[cid] || [],
+      partyType: (clients[cid] || {}).type,
+      journalRows: projectPartyJournalRows(journalDocs, partyLegNameSet(clients[cid] || {}, partyAccounts[cid] || null)),
+      openingBalance: projectOpeningBalance(openingDocs[`clientob_${cid}`] || null),
+      today,
+      overdueDays,
+    });
+    if (plan.send) byClient[cid] = plan;
+    else skippedNotDue += 1;
   });
-  const recv = {};
-  paySnap.forEach((d) => { const p = d.data(); if (p.client_id) recv[p.client_id] = (recv[p.client_id] || 0) + Number(p.amount || 0); });
 
-  const fmt = (n) => 'Rs. ' + Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  let sent = 0, skipped = 0;
-  for (const [cid, agg] of Object.entries(byClient)) {
-    const outstanding = agg.billed - (recv[cid] || 0);
-    if (outstanding <= 1 || agg.overdue.length === 0) { skipped += 1; continue; }
+  let sent = 0, skipped = skippedNotDue;
+  for (const [cid, plan] of Object.entries(byClient)) {
     const client = clients[cid] || {};
     const to = client.email || (client.contacts && client.contacts[0] && client.contacts[0].email);
     if (!to) { skipped += 1; continue; }
@@ -1443,11 +1469,10 @@ async function processDueReminders(appId, today) {
       const last = new Date(logSnap.data().last_sent);
       if ((today - last) / 86400000 < 7) { skipped += 1; continue; }
     }
-    const list = agg.overdue.map((i) => `<li>${i.invoice_no || ''} dated ${i.invoice_date || ''} — ${fmt(i.final_amount)}</li>`).join('');
-    const html = `<p>Dear ${client.name || 'Customer'},</p><p>This is a gentle reminder that the following invoice(s) are overdue, with a total outstanding balance of <b>${fmt(outstanding)}</b>:</p><ul>${list}</ul><p>We would appreciate it if you could arrange payment at your earliest convenience.</p><p>Regards,<br>${org.name || ''}</p>`;
+    const mail = buildReminderEmail({ plan, clientName: client.name, orgName: org.name });
     try {
-      await deliverEmail(cfg, { to, subject: `Payment reminder — ${fmt(outstanding)} outstanding`, html, text: `Dear ${client.name || 'Customer'}, your outstanding balance is ${fmt(outstanding)}. Please arrange payment.` });
-      await logRef.set({ last_sent: today.toISOString(), outstanding, count: (logSnap.exists ? (logSnap.data().count || 0) : 0) + 1 }, { merge: true });
+      await deliverEmail(cfg, { to, ...mail });
+      await logRef.set({ last_sent: today.toISOString(), outstanding: plan.amount, count: (logSnap.exists ? (logSnap.data().count || 0) : 0) + 1 }, { merge: true });
       sent += 1;
     } catch (e) { logger.warn(`[${appId}] reminder failed for ${cid}: ${e.message}`); skipped += 1; }
   }
@@ -1700,15 +1725,7 @@ function pickOrgPublic(org) {
 // tax_invoice) for the EXTERNAL ledger (round-15: was a blacklist). Union of every
 // field PublicLedger renders across the four row types; `id` set by the caller.
 function pickLedgerRow(d) {
-  const r = d.data();
-  const keep = ['amount', 'client_id', 'computed_total', 'date', 'description',
-    'final_amount', 'gst_amount', 'include_in_ledger', 'invoice_date', 'invoice_no',
-    'invoice_ref', 'linked_po_id', 'linked_po_no', 'mode', 'party_company_id',
-    'pi_no', 'project_id', 'project_ids', 'project_name', 'project_names',
-    'reference', 'sale_company_id', 'status', 'vendor_id', 'vendor_name'];
-  const out = { id: d.id };
-  for (const k of keep) { if (r[k] !== undefined) out[k] = r[k]; }
-  return out;
+  return { id: d.id, ...pickLedgerFields(d.data()) };
 }
 
 // WHITELIST projection of a project for the EXTERNAL client/vendor ledger.
@@ -2059,7 +2076,9 @@ exports.createPaymentLink = onCall(
       currency: 'INR',
       accept_partial: false,
       description: description || 'Payment',
-      ...(reference ? { reference_id: reference } : {}),
+      // Also in notes: the provider copies notes to the payment itself, which is all
+      // a payment.captured event carries.
+      ...(reference ? { reference_id: reference, notes: { reference } } : {}),
       ...(customer ? { customer: { name: customer.name || undefined, email: customer.email || undefined, contact: customer.phone || undefined } } : {}),
       notify: { sms: !!(customer && customer.phone), email: !!(customer && customer.email) },
       reminder_enable: true,
@@ -2095,23 +2114,50 @@ exports.razorpayWebhook = onRequest(
         const reference = (pl && pl.reference_id) || (pay && pay.notes && pay.notes.reference) || '';
         const amount = ((pl && pl.amount) || (pay && pay.amount) || 0) / 100;
         const payId = (pay && pay.id) || (pl && pl.id) || '';
-        if (payId) {
-          const dup = await db.collection(`artifacts/${appId}/public/data/payments`).where('razorpay_id', '==', payId).limit(1).get();
-          if (!dup.empty) { res.status(200).send('ok (dup)'); return; }
-        }
-        let project_id = null, client_id = null;
-        if (reference.startsWith('proj:')) {
-          project_id = reference.slice(5);
-          const pdoc = await db.doc(`artifacts/${appId}/public/data/projects/${project_id}`).get();
-          if (pdoc.exists) client_id = pdoc.data().client_id || null;
-        } else if (reference.startsWith('client:')) {
-          client_id = reference.slice(7);
-        }
-        await db.collection(`artifacts/${appId}/public/data/payments`).add({
-          amount, client_id, project_id, mode: 'Razorpay', method: 'Razorpay',
-          reference: payId, razorpay_id: payId, date: new Date().toISOString().slice(0, 10),
-          source: 'razorpay_webhook', recorded_at: new Date().toISOString(),
+        const payments = db.collection(`artifacts/${appId}/public/data/payments`);
+        const invoices = db.collection(`artifacts/${appId}/public/data/tax_invoices`);
+        const dataOf = (snap) => (snap.exists ? snap.data() : null);
+        const target = await resolvePaymentTarget({
+          reference,
+          description: (pl && pl.description) || (pay && pay.description) || '',
+          loadInvoice: (id) => invoices.doc(id).get().then(dataOf),
+          loadProject: (id) => db.doc(`artifacts/${appId}/public/data/projects/${id}`).get().then(dataOf),
+          findInvoicesByNo: (no) => invoices.where('invoice_no', '==', no).limit(2).get().then((s) => s.docs.map((d) => ({ id: d.id, ...d.data() }))),
         });
+        // The provider sends the same payment more than once (retries, and two event
+        // types), sometimes at the same moment, and not every event names the invoice.
+        // Keep one record per payment; if an earlier event could not be matched to a
+        // client and this one can, fill the client in.
+        const alreadyPosted = async (ref, existing) => {
+          if (existing && existing.needs_review && target.client_id) {
+            await ref.update({ ...target, needs_review: false, razorpay_reference: reference });
+            logger.info(`[${appId}] razorpay payment ${payId} matched to client ${target.client_id}`);
+          }
+          res.status(200).send('ok (dup)');
+        };
+        if (payId) {
+          const dup = await payments.where('razorpay_id', '==', payId).limit(1).get();
+          if (!dup.empty) { await alreadyPosted(dup.docs[0].ref, dup.docs[0].data()); return; }
+        }
+        const record = {
+          amount, ...target, mode: 'Razorpay', method: 'Razorpay', remarks: '',
+          reference: payId, razorpay_id: payId, date: new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10),
+          source: 'razorpay_webhook', recorded_at: new Date().toISOString(),
+          // Money received that could not be matched to a client: shown in the books
+          // under "Unknown Party" until someone assigns it in Finance.
+          ...(target.client_id ? {} : { needs_review: true, razorpay_reference: reference }),
+        };
+        if (payId) {
+          const ref = payments.doc(`rzp_${payId}`);
+          try { await ref.create(record); } catch (e) {
+            if (!(e && (e.code === 6 || /already exists/i.test(e.message || '')))) throw e;
+            await alreadyPosted(ref, dataOf(await ref.get()));
+            return;
+          }
+        } else {
+          await payments.add(record);
+        }
+        if (!target.client_id) logger.warn(`[${appId}] razorpay payment ${payId} (${amount}) could not be matched to a client; reference "${reference}"`);
         logger.info(`[${appId}] razorpay payment posted: ${payId} ${amount}`);
       }
       res.status(200).send('ok');

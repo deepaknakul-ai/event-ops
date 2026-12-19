@@ -257,7 +257,25 @@ function foldPartyLedgerAdjustments({ billed = 0, received = 0, journalRows = []
   };
 }
 
+// Fields of a tax invoice, purchase invoice or payment that the EXTERNAL client /
+// vendor ledger link may receive. A whitelist, so a field added to those records
+// later cannot leak. Every field the billing rules read must be listed here:
+// without the three reimbursable fields the link billed a reimbursable twice.
+const LEDGER_ROW_FIELDS = ['amount', 'client_id', 'computed_total', 'date', 'description',
+  'final_amount', 'gst_amount', 'include_in_ledger', 'invoice_date', 'invoice_no',
+  'invoice_ref', 'linked_po_id', 'linked_po_no', 'mode', 'party_company_id',
+  'pi_no', 'project_id', 'project_ids', 'project_name', 'project_names',
+  'reference', 'reimbursable_amount', 'reimbursable_by_project', 'reimbursables_included',
+  'sale_company_id', 'status', 'vendor_id', 'vendor_name'];
+
+function pickLedgerFields(record) {
+  const out = {};
+  for (const k of LEDGER_ROW_FIELDS) { if (record && record[k] !== undefined) out[k] = record[k]; }
+  return out;
+}
+
 module.exports = {
+  pickLedgerFields,
   partyLegNameSet,
   projectPartyJournalRows,
   projectOpeningBalance,

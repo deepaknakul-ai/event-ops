@@ -17,6 +17,91 @@ import { BELOW_BANNER, drawBankPanel, drawColumn, drawLetterhead, drawPageBanner
     return { ...it, cgstRate: rate / 2, sgstRate: rate / 2, cgstAmt: half, sgstAmt: round2(g - half), igstRate: 0, igstAmt: 0 };
   };
 
+  /**
+   * Item lines and totals for printing a tax invoice.
+   *
+   * The invoice STORES its taxable value and GST when it is issued (scaled to the
+   * agreed final amount, plus any reimbursables put on it). The books and GSTR-1
+   * read those stored figures, so the printed totals are always the stored ones,
+   * and the lines are fitted to add up to them, to the paisa:
+   *
+   * - Agreed amount differs from the item prices: every line is scaled.
+   * - Reimbursables on the invoice: items stay at their value and the
+   *   reimbursables print as their own lines, one per GST rate of the invoice
+   *   (that is how they were taxed when the invoice was saved).
+   * - The project no longer matches the invoice (items edited after issue):
+   *   `changedSinceIssue`. The lines print as they are now and are NOT made to
+   *   fit; forcing them would put tax on the wrong lines.
+   * - Old invoice with nothing stored: `fromItems`, the item figures as they are.
+   */
+  export const fitItemsToInvoice = (invoice, rawItems, isIGST) => {
+    const items = (rawItems || []).map((it) => rebucketGstItem(it, isIGST));
+    const taxOf = (it) => round2((it.cgstAmt || 0) + (it.sgstAmt || 0) + (it.igstAmt || 0));
+    const sum = (rows, pick) => round2(rows.reduce((s, r) => s + pick(r), 0));
+    const itemsTaxable = sum(items, (it) => it.taxable || 0);
+    const itemsTax = sum(items, taxOf);
+    const itemsTotal = round2(itemsTaxable + itemsTax);
+
+    if (invoice?.taxable == null || invoice?.gst_amount == null) {
+      return {
+        lines: items, fromItems: true, adjusted: false, changedSinceIssue: false,
+        totals: { taxable: itemsTaxable, cgst: sum(items, (it) => it.cgstAmt || 0), sgst: sum(items, (it) => it.sgstAmt || 0), igst: sum(items, (it) => it.igstAmt || 0), gst: itemsTax, total: itemsTotal },
+      };
+    }
+
+    const taxable = round2(invoice.taxable);
+    const gst = round2(invoice.gst_amount);
+    const cgst = isIGST ? 0 : (invoice.cgst_amount != null ? round2(invoice.cgst_amount) : round2(gst / 2));
+    const totals = { taxable, cgst, sgst: isIGST ? 0 : round2(gst - cgst), igst: isIGST ? gst : 0, gst, total: round2(taxable + gst) };
+    const result = (lines, extra = {}) => ({ lines, totals, fromItems: false, adjusted: false, changedSinceIssue: false, ...extra });
+    if (!(itemsTotal > 0)) return result([]);
+
+    // Saving scales taxable and tax by ONE factor. If the stored figures are not the
+    // current lines times one factor, the project has changed since the invoice.
+    const wholeScale = totals.total / itemsTotal;
+    if (Math.abs(itemsTaxable * wholeScale - taxable) > 1 || Math.abs(itemsTax * wholeScale - gst) > 1) {
+      return result(items, { changedSinceIssue: true });
+    }
+
+    const reimbursable = invoice.reimbursables_included ? round2(invoice.reimbursable_amount) : 0;
+    const itemScale = (totals.total - reimbursable) / itemsTotal;
+    const lines = items.map((it) => ({ ...it, taxable: round2((it.taxable || 0) * itemScale), tax: round2(taxOf(it) * itemScale) }));
+    if (reimbursable > 0) {
+      // The part of each rate's value that is the reimbursables.
+      const rates = [...new Set(items.map((it) => it.gstRate ?? 0))].sort((x, y) => y - x);
+      rates.forEach((rate) => {
+        const group = items.filter((it) => (it.gstRate ?? 0) === rate);
+        const part = { taxable: round2(sum(group, (it) => it.taxable || 0) * (wholeScale - itemScale)), tax: round2(sum(group, taxOf) * (wholeScale - itemScale)) };
+        if (part.taxable <= 0 && part.tax <= 0) return;
+        lines.push({ description: 'Client reimbursable expenses', hsn: '', ...part, gstRate: rate, cgstRate: isIGST ? 0 : rate / 2, sgstRate: isIGST ? 0 : rate / 2, igstRate: isIGST ? rate : 0 });
+      });
+    }
+    // Paise left over from rounding each line: taxable on the last line, tax on the
+    // last line that carries tax (never on a 0% line).
+    const lastTaxed = [...lines].reverse().find((l) => l.tax > 0);
+    const last = lines[lines.length - 1];
+    last.taxable = round2(last.taxable + taxable - sum(lines, (l) => l.taxable));
+    if (lastTaxed) lastTaxed.tax = round2(lastTaxed.tax + gst - sum(lines, (l) => l.tax));
+    lines.forEach((l) => {
+      l.igstAmt = isIGST ? l.tax : 0;
+      l.cgstAmt = isIGST ? 0 : round2(l.tax / 2);
+      l.sgstAmt = isIGST ? 0 : round2(l.tax - l.cgstAmt);
+    });
+    if (!isIGST && lastTaxed) {
+      // Same for the CGST / SGST halves, so each head matches the invoice.
+      const diff = round2(cgst - sum(lines, (l) => l.cgstAmt));
+      lastTaxed.cgstAmt = round2(lastTaxed.cgstAmt + diff);
+      lastTaxed.sgstAmt = round2(lastTaxed.sgstAmt - diff);
+    }
+    lines.forEach((l) => { l.total = round2(l.taxable + l.tax); });
+    return result(lines, { adjusted: Math.abs(totals.total - reimbursable - itemsTotal) >= 1 });
+  };
+
+  // Shown under the item table when the lines are not simply the item prices.
+  const fitNote = (fit) => (fit.changedSinceIssue
+    ? 'The items of this project have changed since this invoice was issued. The totals below are as invoiced.'
+    : fit.adjusted ? 'Item values are adjusted to the agreed invoice amount.' : '');
+
   export const generateClassicInvoicePDF = async (invoice, ctx) => {
   const { clients, projects, getOrgSettings, logAction, addToast } = ctx;
     try {
@@ -121,11 +206,11 @@ import { BELOW_BANNER, drawBankPanel, drawColumn, drawLetterhead, drawPageBanner
       // invoice (edited GSTIN, missing snapshot, live client data), the printed
       // columns showed 0% / ₹0.00 tax on every line — worst on the 0%/5%
       // logistics charges (transport, accommodation, travel, food).
-      const allItems = [];
-      linkedProjects.forEach(p => {
-        const bd = getProjectGSTBreakdown(p, splitOrgGstin, billToGstin || '');
-        allItems.push(...bd.items.map(it => rebucketGstItem(it, isIGST)));
-      });
+      const rawItems = [];
+      linkedProjects.forEach(p => { rawItems.push(...getProjectGSTBreakdown(p, splitOrgGstin, billToGstin || '').items); });
+      // Lines and totals follow the figures STORED on the invoice (see fitItemsToInvoice).
+      const fit = fitItemsToInvoice(invoice, rawItems, isIGST);
+      const allItems = fit.lines;
 
       const colHeaders = isIGST
         ? ['#','HSN','Description','Qty','Days','Rate','Taxable','IGST%','IGST Amt','Total']
@@ -150,17 +235,21 @@ import { BELOW_BANNER, drawBankPanel, drawColumn, drawLetterhead, drawPageBanner
       y = pdfDoc.lastAutoTable.finalY + 4;
 
       // GST summary
-      let totTaxable=0, totCgst=0, totSgst=0, totIgst=0, totTotal=0;
-      allItems.forEach(item => { totTaxable+=item.taxable; totCgst+=item.cgstAmt||0; totSgst+=item.sgstAmt||0; totIgst+=item.igstAmt||0; totTotal+=item.total; });
+      if (fitNote(fit)) {
+        pdfDoc.setFontSize(7.5); pdfDoc.setFont('helvetica', 'italic'); pdfDoc.setTextColor(100, 100, 100);
+        pdfDoc.text(fitNote(fit), margin, y);
+        pdfDoc.setFont('helvetica', 'normal'); pdfDoc.setTextColor(0, 0, 0);
+        y += 4;
+      }
+      const summaryRows = [['Taxable Amount', formatCurrencyPDF(fit.totals.taxable)]];
+      if (isIGST) { summaryRows.push(['IGST', formatCurrencyPDF(fit.totals.igst)]); }
+      else { summaryRows.push(['CGST', formatCurrencyPDF(fit.totals.cgst)]); summaryRows.push(['SGST', formatCurrencyPDF(fit.totals.sgst)]); }
 
-      const summaryRows = [['Taxable Amount', formatCurrencyPDF(totTaxable)]];
-      if (isIGST) { summaryRows.push(['IGST', formatCurrencyPDF(totIgst)]); }
-      else { summaryRows.push(['CGST', formatCurrencyPDF(totCgst)]); summaryRows.push(['SGST', formatCurrencyPDF(totSgst)]); }
-
-      const finalAmt = invoice.final_amount != null ? invoice.final_amount : totTotal;
-      if (Math.abs(finalAmt - totTotal) > 0.01) {
-        summaryRows.push(['Sub-Total (as calculated)', formatCurrencyPDF(totTotal)]);
-        summaryRows.push(['Adjustment / Agreed Amount', formatCurrencyPDF(finalAmt - totTotal)]);
+      const finalAmt = invoice.final_amount != null ? invoice.final_amount : fit.totals.total;
+      // Only an old invoice with nothing stored can differ from its lines here.
+      if (Math.abs(finalAmt - fit.totals.total) > 0.01) {
+        summaryRows.push(['Sub-Total (as calculated)', formatCurrencyPDF(fit.totals.total)]);
+        summaryRows.push(['Adjustment / Agreed Amount', formatCurrencyPDF(finalAmt - fit.totals.total)]);
       }
       summaryRows.push(['GRAND TOTAL', formatCurrencyPDF(finalAmt)]);
 
@@ -278,9 +367,11 @@ import { BELOW_BANNER, drawBankPanel, drawColumn, drawLetterhead, drawPageBanner
            || (!parseFloat(invoice.cgst_amount || 0)
                && rawItems.reduce((s, it) => s + (it.igstAmt || 0), 0) > 0));
       // Item splits re-bucketed to that direction (rate + total tax preserved).
-      const allItems = rawItems.map(it => rebucketGstItem(it, isIGST));
+      // Lines and totals follow the figures STORED on the invoice (see fitItemsToInvoice).
+      const fit = fitItemsToInvoice(invoice, rawItems, isIGST);
+      const allItems = fit.lines;
       const finalAmt = invoice.final_amount != null ? parseFloat(invoice.final_amount) : (invoice.computed_total || 0);
-      const subTotal = round2(allItems.reduce((s, it) => s + (it.total || 0), 0));
+      const subTotal = fit.totals.total;
       const roundOff = round2(finalAmt - subTotal);
 
       // Running balance — consistent with the client ledger: the client's billed
@@ -289,7 +380,9 @@ import { BELOW_BANNER, drawBankPanel, drawColumn, drawLetterhead, drawPageBanner
       // counted, not just tax_invoices) − all payments received.
       const cid = invoice.client_id;
       const clientPays = (payments || []).filter(p => p.client_id === cid || p.party_id === cid);
-      const totalPaid = clientPays.reduce((s, p) => s + parseFloat(p.amount || 0), 0);
+      // Payments against THIS invoice are shown as Received below, so they are not
+      // part of the balance brought forward.
+      const totalPaid = clientPays.filter(p => p.invoice_id !== invoice.id).reduce((s, p) => s + parseFloat(p.amount || 0), 0);
       const activeClientInvoices = (taxInvoices || []).filter(i => i.client_id === cid && i.status !== 'Cancelled');
       const otherInvTotal = activeClientInvoices
         .filter(i => i.id !== invoice.id)
@@ -391,7 +484,7 @@ import { BELOW_BANNER, drawBankPanel, drawColumn, drawLetterhead, drawPageBanner
           formatCurrencyPDF(it.total),
         ];
       });
-      const totalGst = round2(allItems.reduce((s, it) => s + (it.cgstAmt || 0) + (it.sgstAmt || 0) + (it.igstAmt || 0), 0));
+      const totalGst = fit.totals.gst;
       autoTable(doc, {
         startY: y,
         head: [['#', 'Item name', 'HSN/SAC', 'DAYS', 'Quantity', 'Unit', 'Price/Unit', 'GST', 'Amount']],
@@ -408,6 +501,12 @@ import { BELOW_BANNER, drawBankPanel, drawColumn, drawLetterhead, drawPageBanner
         },
       });
       y = doc.lastAutoTable.finalY + 4;
+      if (fitNote(fit)) {
+        doc.setFontSize(7); doc.setFont('helvetica', 'italic'); doc.setTextColor(100, 100, 100);
+        doc.text(fitNote(fit), margin, y);
+        doc.setFont('helvetica', 'normal'); doc.setTextColor(0, 0, 0);
+        y += 4;
+      }
 
       // ── 4 & 5. Tax-type table (left) + totals stack (right) ──
       // Built from the STORED, reconciled invoice fields (taxable + GST === final

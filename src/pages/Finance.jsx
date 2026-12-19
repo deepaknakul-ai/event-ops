@@ -76,7 +76,7 @@ const Finance = ({ clients, employees, projects, payments, payouts, vendorPaymen
         date: item.date,
         mode: item.mode,
         reference: item.reference,
-        remarks: item.remarks,
+        remarks: item.remarks || '',
       project_id: item.project_id || '',
       party_company_id: item.party_company_id || 'primary',
       // Untyped legacy payouts keep '' so saving FORCES an explicit choice —

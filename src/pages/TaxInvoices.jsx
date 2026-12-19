@@ -698,7 +698,7 @@ const TaxInvoices = ({
     try {
       addToast('Generating payment link…', 'info');
       const fn = httpsCallable(getFunctions(), 'createPaymentLink');
-      const res = await fn({ appId, amount: inv.final_amount, description: `Invoice ${inv.invoice_no}`, reference: `proj:${inv.project_id}`, customer: { name: cl.name, email: partyEmail(cl), phone: partyPhone(cl) } });
+      const res = await fn({ appId, amount: inv.final_amount, description: `Invoice ${inv.invoice_no}`, reference: `inv:${inv.id}:${Date.now().toString(36)}`, customer: { name: cl.name, email: partyEmail(cl), phone: partyPhone(cl) } });
       const url = res.data?.url;
       if (!url) throw new Error('No link returned');
       try { await navigator.clipboard.writeText(url); } catch { /* ignore */ }

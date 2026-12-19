@@ -1,5 +1,6 @@
 // Accounting report / GST / AI export builders — extracted from Accounting.jsx.
 import * as XLSX from "@e965/xlsx";
+import { gstPeriodLabel, gstReturnPeriod } from './gstPeriod';
 
 export const exportReport = (type, ctx) => {
   const { fyFilter, snapshot, ageingData, addToast } = ctx;
@@ -46,9 +47,14 @@ export const exportReport = (type, ctx) => {
   };
 
 export const exportGstToExcel = (reportType, ctx) => {
-  const { fyFilter, gstData, addToast } = ctx;
+  const { fyFilter, gstData, addToast, period } = ctx;
     const wb = XLSX.utils.book_new();
     const fy = fyFilter === 'all' ? 'All' : fyFilter;
+    const noteRows = (kind) => (gstData.gstNotes || []).filter(n => n.kind === kind).map(n => ({
+      'Date': n.date, 'Note No': n.noteNo, 'Party': n.partyName, 'Party GSTIN': n.partyGstin, 'Against Invoice': n.originalInvoice,
+      'Place of Supply': n.placeOfSupply, 'Supply Type': n.supplyType, 'Taxable (₹)': n.taxable,
+      'CGST (₹)': n.cgst, 'SGST (₹)': n.sgst, 'IGST (₹)': n.igst, 'Total (₹)': n.total,
+    }));
 
     if (reportType === 'gstr1' || reportType === 'all') {
       const rows = gstData.gstr1.map(r => ({
@@ -57,6 +63,8 @@ export const exportGstToExcel = (reportType, ctx) => {
         'CGST (₹)': r.cgst, 'SGST (₹)': r.sgst, 'IGST (₹)': r.igst, 'Total (₹)': r.total, 'Source': r.source,
       }));
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'GSTR-1 Sales');
+      const credits = noteRows('credit_note');
+      if (credits.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(credits), 'GSTR-1 Credit Notes');
     }
     if (reportType === 'gstr2' || reportType === 'all') {
       const rows = gstData.gstr2.map(r => ({
@@ -65,6 +73,8 @@ export const exportGstToExcel = (reportType, ctx) => {
         'CGST (₹)': r.cgst, 'SGST (₹)': r.sgst, 'IGST (₹)': r.igst, 'Total (₹)': r.total,
       }));
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'GSTR-2 Purchases');
+      const debits = noteRows('debit_note');
+      if (debits.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(debits), 'GSTR-2 Debit Notes');
     }
     if (reportType === 'gstr3b' || reportType === 'all') {
       const s = gstData.gstr3b;
@@ -84,204 +94,198 @@ export const exportGstToExcel = (reportType, ctx) => {
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'HSN Summary');
     }
 
-    XLSX.writeFile(wb, `GST_Reports_${fy}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    XLSX.writeFile(wb, `GST_Reports_${fy}${gstReturnPeriod(period) ? `_${gstReturnPeriod(period)}` : ''}_${new Date().toISOString().slice(0, 10)}.xlsx`);
     addToast('GST report exported to Excel', 'success');
   };
 
-export const exportGstrJson = (kind, ctx) => {
-  const { fyFilter, gstData, orgGstin, addToast } = ctx;
-    const fy = fyFilter === 'all' ? 'All' : fyFilter;
-    const periodFromDate = (d) => {
-      if (!d) return '';
-      const dt = new Date(d);
-      if (Number.isNaN(dt.getTime())) return '';
-      const mm = String(dt.getMonth() + 1).padStart(2, '0');
-      return `${mm}${dt.getFullYear()}`;
-    };
-    // Prefer the actual data date over "today" so exporting historical
-    // months produces the correct `fp` / `ret_period`.
-    const referenceDate = (() => {
-      const sales = gstData.gstr1 || [];
-      const purchases = gstData.gstr2 || [];
-      const allDates = [...sales, ...purchases]
-        .map((r) => r.date)
-        .filter(Boolean)
-        .sort();
-      return allDates.length ? allDates[allDates.length - 1] : new Date().toISOString();
-    })();
-    const stateCode = (orgGstin || '').slice(0, 2) || '00';
-    // GSTIN validator — 15 chars, 2-digit state, 10-char PAN, entity char,
-    // 'Z' at position 14, alphanumeric check at 15. Returns a category.
-    const classifyGstin = (gstin) => {
-      const g = String(gstin || '').trim().toUpperCase();
-      if (g.length !== 15) return 'UNREG';
-      if (!/^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(g)) return 'UNREG';
-      // UINs follow the same 15-char pattern but are identified in-app via
-      // the explicit client_type field (maintained in /clients). Without
-      // that context, treat every valid 15-char GSTIN as regular (B2B),
-      // which means it's excluded from inter_sup entirely — the safer
-      // classification (missing data vs. mis-classification).
-      return 'REG';
-    };
-    let payload;
-    let filename;
+// B2C invoices to another state above this value are reported one by one (B2C Large).
+// Rs 1 lakh for invoices from 1 August 2024, Rs 2.5 lakh before.
+const b2clLimit = (date) => (String(date || '').slice(0, 10) < '2024-08-01' ? 250000 : 100000);
 
-    if (kind === 'gstr1') {
-      const rows = gstData.gstr1 || [];
-      const fp = periodFromDate(referenceDate);
-      // Group B2B by client GSTIN -> invoices array.
-      const b2bMap = new Map();
-      const b2cl = []; // inter-state to unregistered, invoice value > 2.5L
-      const b2csMap = new Map(); // intra-state aggregated by rate
-      const blendedRate = (r) => (Number(r.cgst || 0) + Number(r.sgst || 0) + Number(r.igst || 0)) > 0 && Number(r.taxable || 0) > 0
-        ? +(((Number(r.cgst || 0) + Number(r.sgst || 0) + Number(r.igst || 0)) / Number(r.taxable)) * 100).toFixed(2)
-        : 0;
-      rows.forEach((r) => {
-        const isInter = r.placeOfSupply && stateCode && r.placeOfSupply.slice(0, 2) !== stateCode;
-        // Rate-wise slabs: one per GST rate when a breakup exists, else a single
-        // blended slab — so a mixed-rate invoice files correctly under each rate.
-        const slabs = (Array.isArray(r.gst_breakup) && r.gst_breakup.length)
-          ? r.gst_breakup.map(b => ({ rt: Number(b.rate || 0), txval: Number(b.taxable || 0), iamt: Number(b.igst || 0), camt: Number(b.cgst || 0), samt: Number(b.sgst || 0) }))
-          : [{ rt: blendedRate(r), txval: Number(r.taxable || 0), iamt: Number(r.igst || 0), camt: Number(r.cgst || 0), samt: Number(r.sgst || 0) }];
-        const itms = slabs.map((s, i) => ({ num: i + 1, itm_det: { txval: s.txval, rt: s.rt, iamt: s.iamt, camt: s.camt, samt: s.samt, csamt: 0 } }));
-        const inv = {
-          inum: r.invoiceNo || '',
-          idt: r.date ? new Date(r.date).toLocaleDateString('en-GB').replace(/\//g, '-') : '',
-          val: Number(r.total || 0),
-          pos: (r.placeOfSupply || '').slice(0, 2) || stateCode,
-          rchrg: 'N',
-          inv_typ: 'R',
-          itms,
-        };
-        if (r.clientGstin && classifyGstin(r.clientGstin) === 'REG') {
-          if (!b2bMap.has(r.clientGstin)) b2bMap.set(r.clientGstin, { ctin: r.clientGstin, inv: [] });
-          b2bMap.get(r.clientGstin).inv.push(inv);
-        } else if (isInter && Number(r.total || 0) > 250000) {
-          b2cl.push({ pos: inv.pos, inv: [{ inum: inv.inum, idt: inv.idt, val: inv.val, itms }] });
-        } else {
-          // B2CS: aggregate each rate slab into its own bucket.
-          slabs.forEach((s) => {
-            const key = `${s.rt}|${inv.pos}|${isInter ? 'INTER' : 'INTRA'}`;
-            if (!b2csMap.has(key)) {
-              b2csMap.set(key, { sply_ty: isInter ? 'INTER' : 'INTRA', rt: s.rt, typ: 'OE', pos: inv.pos, txval: 0, iamt: 0, camt: 0, samt: 0, csamt: 0 });
-            }
-            const bucket = b2csMap.get(key);
-            bucket.txval += s.txval;
-            bucket.iamt += s.iamt;
-            bucket.camt += s.camt;
-            bucket.samt += s.samt;
-          });
-        }
-      });
-      const hsn = (gstData.hsnSummary || []).map((h, i) => ({
-        num: i + 1,
-        hsn_sc: h.hsn || '',
-        uqc: 'NOS',
-        qty: 0,
-        txval: Number(h.salesTaxable || 0),
-        iamt: 0, camt: 0, samt: 0, csamt: 0,
-        rt: Number(h.gstRate || 0),
-      }));
-      payload = {
-        gstin: orgGstin || '',
-        fp,
-        gt: 0,
-        cur_gt: 0,
-        b2b: Array.from(b2bMap.values()),
-        b2cl,
-        b2cs: Array.from(b2csMap.values()),
-        hsn: { data: hsn },
-      };
-      filename = `GSTR1_${orgGstin || 'NA'}_${fp || fy}.json`;
-    } else if (kind === 'gstr3b') {
-      const s = gstData.gstr3b || {};
-      const fp = periodFromDate(referenceDate);
-      // Split outward supplies to unregistered / composition / UIN holders
-      // by place-of-supply state for the inter_sup section. Without a
-      // reliable composition/UIN flag in-app, we currently only split
-      // unregistered (no GSTIN) — the common case. Registered B2B is
-      // excluded from inter_sup per GSTN spec anyway.
-      const unregMap = new Map(); // pos -> { pos, txval, iamt }
-      (gstData.gstr1 || []).forEach((r) => {
-        const pos = (r.placeOfSupply || '').slice(0, 2);
-        if (!pos || pos === stateCode) return; // only inter-state goes here
-        const cat = classifyGstin(r.clientGstin);
-        if (cat !== 'UNREG') return;
-        const txval = Number(r.taxable || 0);
-        const iamt = Number(r.igst || 0);
-        if (!unregMap.has(pos)) unregMap.set(pos, { pos, txval: 0, iamt: 0 });
-        const b = unregMap.get(pos);
-        b.txval += txval;
-        b.iamt += iamt;
-      });
-      const toDetails = (m) => Array.from(m.values()).map((v) => ({
-        pos: v.pos,
-        txval: +v.txval.toFixed(2),
-        iamt: +v.iamt.toFixed(2),
-      }));
-      // Inward supplies intra/inter split (GST-taxable purchases only).
-      let inwardInter = 0;
-      let inwardIntra = 0;
-      (gstData.gstr2 || []).forEach((r) => {
-        const total = Number(r.taxable || 0);
-        if (Number(r.igst || 0) > 0) inwardInter += total;
-        else inwardIntra += total;
-      });
-      payload = {
-        gstin: orgGstin || '',
-        ret_period: fp,
-        sup_details: {
-          osup_det: {
-            txval: Number(s.outputTaxable || 0),
-            iamt: Number(s.outputIgst || 0),
-            camt: Number(s.outputCgst || 0),
-            samt: Number(s.outputSgst || 0),
-            csamt: 0,
-          },
-          osup_zero: { txval: 0, iamt: 0, csamt: 0 },
-          osup_nil_exmp: { txval: 0 },
-          isup_rev: { txval: 0, iamt: 0, camt: 0, samt: 0, csamt: 0 },
-          osup_nongst: { txval: 0 },
-        },
-        inter_sup: {
-          unreg_details: toDetails(unregMap),
-          comp_details: [],
-          uin_details: [],
-        },
-        itc_elg: {
-          itc_avl: [
-            { ty: 'IMPG', iamt: 0, camt: 0, samt: 0, csamt: 0 },
-            { ty: 'IMPS', iamt: 0, camt: 0, samt: 0, csamt: 0 },
-            { ty: 'ISRC', iamt: 0, camt: 0, samt: 0, csamt: 0 },
-            { ty: 'ISD', iamt: 0, camt: 0, samt: 0, csamt: 0 },
-            {
-              ty: 'OTH',
-              iamt: Number(s.inputIgst || 0),
-              camt: Number(s.inputCgst || 0),
-              samt: Number(s.inputSgst || 0),
-              csamt: 0,
-            },
-          ],
-          itc_rev: [],
-          itc_net: {
-            iamt: Number(s.inputIgst || 0),
-            camt: Number(s.inputCgst || 0),
-            samt: Number(s.inputSgst || 0),
-            csamt: 0,
-          },
-          itc_inelg: [],
-        },
-        inward_sup: {
-          isup_details: [
-            { ty: 'GST', inter: +inwardInter.toFixed(2), intra: +inwardIntra.toFixed(2) },
-            { ty: 'NONGST', inter: 0, intra: 0 },
-          ],
-        },
-      };
-      filename = `GSTR3B_${orgGstin || 'NA'}_${fp || fy}.json`;
+// GST rates a return accepts. A rate worked out from typed amounts is only ever
+// approximately one of these (paise rounding), so it is matched to the nearest.
+const GST_RATES = [0, 0.1, 0.25, 1, 1.5, 3, 5, 6, 7.5, 12, 18, 28, 40];
+const standardRate = (rate) => GST_RATES.find((r) => Math.abs(r - rate) <= 0.5 && (r > 0) === (rate > 0));
+
+const paise = (n) => Math.round(((Number(n) || 0) + Number.EPSILON) * 100) / 100;
+const portalDate = (d) => {
+  const s = String(d || '').slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? `${s.slice(8, 10)}-${s.slice(5, 7)}-${s.slice(0, 4)}` : '';
+};
+// 15 chars: 2-digit state, 10-char PAN, entity char, 'Z', check char.
+const isRegisteredGstin = (gstin) => /^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(String(gstin || '').trim().toUpperCase());
+const rateOf = (taxable, tax) => (Number(taxable) > 0 && Number(tax) > 0 ? +((Number(tax) / Number(taxable)) * 100).toFixed(2) : 0);
+
+/**
+ * A credit note as one slab per GST rate. Notes store amounts only, not a rate:
+ * - the amounts fit a standard rate: one slab at that rate;
+ * - otherwise, against a mixed-rate invoice: split across that invoice's rates;
+ * - otherwise one slab at the worked-out rate, marked `odd` for the user to check.
+ */
+const noteSlabs = (n) => {
+  const heads = { igst: Number(n.igst || 0), cgst: Number(n.cgst || 0), sgst: Number(n.sgst || 0) };
+  const worked = rateOf(n.taxable, n.gst);
+  const rate = Number(n.gst || 0) > 0 && !(Number(n.taxable) > 0) ? undefined : standardRate(worked);
+  if (rate !== undefined) return [{ rt: rate, txval: paise(n.taxable), iamt: paise(heads.igst), camt: paise(heads.cgst), samt: paise(heads.sgst) }];
+  const base = (Array.isArray(n.originalBreakup) ? n.originalBreakup : []).filter((s) => Number(s.taxable) > 0);
+  const baseTaxable = base.reduce((s, b) => s + Number(b.taxable), 0);
+  const baseTax = base.reduce((s, b) => s + Number(b.cgst || 0) + Number(b.sgst || 0) + Number(b.igst || 0), 0);
+  if (base.length < 2 || !(baseTax > 0)) return [{ rt: worked, txval: paise(n.taxable), iamt: paise(heads.igst), camt: paise(heads.cgst), samt: paise(heads.sgst), odd: true }];
+  const left = { txval: paise(n.taxable), ...Object.fromEntries(Object.entries(heads).map(([k, v]) => [k, paise(v)])) };
+  return base.map((b, i) => {
+    const last = i === base.length - 1;
+    const taxShare = (Number(b.cgst || 0) + Number(b.sgst || 0) + Number(b.igst || 0)) / baseTax;
+    const part = (key, share) => { const v = last ? paise(left[key]) : paise((key === 'txval' ? Number(n.taxable) : heads[key]) * share); left[key] = paise(left[key] - v); return v; };
+    return { rt: Number(b.rate || 0), txval: part('txval', Number(b.taxable) / baseTaxable), iamt: part('igst', taxShare), camt: part('cgst', taxShare), samt: part('sgst', taxShare) };
+  });
+};
+
+/** Things in this period's data that the GST portal is likely to reject. */
+export const findGstr1Issues = (gstData) => (gstData.gstNotes || [])
+  .filter((n) => n.kind === 'credit_note' && noteSlabs(n).some((s) => s.odd))
+  .map((n) => `Credit note ${n.noteNo || ''}: GST of ${rateOf(n.taxable, n.gst)}% of the taxable value is not a standard GST rate.`);
+
+/**
+ * GSTR-1 file for ONE return period. `gstData` must already hold only that
+ * period's rows; `fp` is the period (MMYYYY) chosen by the user.
+ */
+export const buildGstr1Json = (gstData, { orgGstin, fp }) => {
+  const stateCode = (orgGstin || '').slice(0, 2) || '00';
+  const b2bMap = new Map();
+  const b2cl = [];
+  const b2csMap = new Map(); // B2C small, added up by rate and place of supply
+  const b2csBucket = (rt, pos, isInter) => {
+    const key = `${rt}|${pos}|${isInter ? 'INTER' : 'INTRA'}`;
+    if (!b2csMap.has(key)) b2csMap.set(key, { sply_ty: isInter ? 'INTER' : 'INTRA', rt, typ: 'OE', pos, txval: 0, iamt: 0, camt: 0, samt: 0, csamt: 0 });
+    return b2csMap.get(key);
+  };
+
+  (gstData.gstr1 || []).forEach((r) => {
+    const pos = (r.placeOfSupply || '').slice(0, 2) || stateCode;
+    const isInter = pos !== stateCode;
+    // One slab per GST rate when the invoice stored a breakup, else one blended slab.
+    const slabs = (Array.isArray(r.gst_breakup) && r.gst_breakup.length)
+      ? r.gst_breakup.map((s) => ({ rt: Number(s.rate || 0), txval: paise(s.taxable), iamt: paise(s.igst), camt: paise(s.cgst), samt: paise(s.sgst) }))
+      : [{ rt: rateOf(r.taxable, Number(r.cgst || 0) + Number(r.sgst || 0) + Number(r.igst || 0)), txval: paise(r.taxable), iamt: paise(r.igst), camt: paise(r.cgst), samt: paise(r.sgst) }];
+    const itms = slabs.map((s, i) => ({ num: i + 1, itm_det: { txval: s.txval, rt: s.rt, iamt: s.iamt, camt: s.camt, samt: s.samt, csamt: 0 } }));
+    const inv = { inum: r.invoiceNo || '', idt: portalDate(r.date), val: paise(r.total), pos, rchrg: 'N', inv_typ: 'R', itms };
+    if (isRegisteredGstin(r.clientGstin)) {
+      if (!b2bMap.has(r.clientGstin)) b2bMap.set(r.clientGstin, { ctin: r.clientGstin, inv: [] });
+      b2bMap.get(r.clientGstin).inv.push(inv);
+    } else if (isInter && Number(r.total || 0) > b2clLimit(r.date)) {
+      b2cl.push({ pos, inv: [{ inum: inv.inum, idt: inv.idt, val: inv.val, itms }] });
     } else {
-      return;
+      slabs.forEach((s) => {
+        const bucket = b2csBucket(s.rt, pos, isInter);
+        bucket.txval += s.txval; bucket.iamt += s.iamt; bucket.camt += s.camt; bucket.samt += s.samt;
+      });
     }
+  });
+
+  // Credit notes to clients. Registered client: listed under cdnr. Unregistered:
+  // listed under cdnur only when the original invoice was B2C Large; otherwise the
+  // portal expects the B2C small total to be reduced.
+  const cdnrMap = new Map();
+  const cdnur = [];
+  (gstData.gstNotes || []).filter((n) => n.kind === 'credit_note').forEach((n) => {
+    const pos = (n.placeOfSupply || '').slice(0, 2) || stateCode;
+    const isInter = pos !== stateCode;
+    const slabs = noteSlabs(n);
+    const head = { ntty: 'C', nt_num: n.noteNo || '', nt_dt: portalDate(n.date), val: paise(n.total) };
+    if (isRegisteredGstin(n.partyGstin)) {
+      if (!cdnrMap.has(n.partyGstin)) cdnrMap.set(n.partyGstin, { ctin: n.partyGstin, nt: [] });
+      cdnrMap.get(n.partyGstin).nt.push({ ...head, pos, rchrg: 'N', inv_typ: 'R',
+        itms: slabs.map((s, i) => ({ num: i + 1, itm_det: { txval: s.txval, rt: s.rt, iamt: s.iamt, camt: s.camt, samt: s.samt, csamt: 0 } })) });
+    } else if (isInter && Number(n.originalInvoiceTotal || 0) > b2clLimit(n.originalInvoiceDate || n.date)) {
+      cdnur.push({ ...head, typ: 'B2CL', pos, itms: slabs.map((s, i) => ({ num: i + 1, itm_det: { txval: s.txval, rt: s.rt, iamt: s.iamt, csamt: 0 } })) });
+    } else {
+      slabs.forEach((s) => {
+        const bucket = b2csBucket(s.rt, pos, isInter);
+        bucket.txval -= s.txval; bucket.iamt -= s.iamt; bucket.camt -= s.camt; bucket.samt -= s.samt;
+      });
+    }
+  });
+
+  const hsn = (gstData.hsnSummary || []).map((h, i) => ({
+    num: i + 1, hsn_sc: h.hsn || '', uqc: 'NOS', qty: 0, txval: paise(h.salesTaxable), iamt: 0, camt: 0, samt: 0, csamt: 0, rt: Number(h.gstRate || 0),
+  }));
+  return {
+    gstin: orgGstin || '',
+    fp,
+    gt: 0,
+    cur_gt: 0,
+    b2b: Array.from(b2bMap.values()),
+    b2cl,
+    b2cs: Array.from(b2csMap.values()).map((b) => ({ ...b, txval: paise(b.txval), iamt: paise(b.iamt), camt: paise(b.camt), samt: paise(b.samt) })),
+    cdnr: Array.from(cdnrMap.values()),
+    cdnur,
+    hsn: { data: hsn },
+  };
+};
+
+/** GSTR-3B file for ONE return period (see buildGstr1Json). */
+export const buildGstr3bJson = (gstData, { orgGstin, fp }) => {
+  const stateCode = (orgGstin || '').slice(0, 2) || '00';
+  const s = gstData.gstr3b || {};
+  // Inter-state supplies to unregistered buyers, by place of supply.
+  const unregMap = new Map();
+  (gstData.gstr1 || []).forEach((r) => {
+    const pos = (r.placeOfSupply || '').slice(0, 2);
+    if (!pos || pos === stateCode || isRegisteredGstin(r.clientGstin)) return;
+    if (!unregMap.has(pos)) unregMap.set(pos, { pos, txval: 0, iamt: 0 });
+    const b = unregMap.get(pos);
+    b.txval += Number(r.taxable || 0);
+    b.iamt += Number(r.igst || 0);
+  });
+  let inwardInter = 0;
+  let inwardIntra = 0;
+  (gstData.gstr2 || []).forEach((r) => {
+    if (Number(r.igst || 0) > 0) inwardInter += Number(r.taxable || 0);
+    else inwardIntra += Number(r.taxable || 0);
+  });
+  const itc = { iamt: paise(s.inputIgst), camt: paise(s.inputCgst), samt: paise(s.inputSgst), csamt: 0 };
+  const none = { iamt: 0, camt: 0, samt: 0, csamt: 0 };
+  return {
+    gstin: orgGstin || '',
+    ret_period: fp,
+    sup_details: {
+      osup_det: { txval: paise(s.outputTaxable), iamt: paise(s.outputIgst), camt: paise(s.outputCgst), samt: paise(s.outputSgst), csamt: 0 },
+      osup_zero: { txval: 0, iamt: 0, csamt: 0 },
+      osup_nil_exmp: { txval: 0 },
+      isup_rev: { txval: 0, iamt: 0, camt: 0, samt: 0, csamt: 0 },
+      osup_nongst: { txval: 0 },
+    },
+    inter_sup: {
+      unreg_details: Array.from(unregMap.values()).map((v) => ({ pos: v.pos, txval: paise(v.txval), iamt: paise(v.iamt) })),
+      comp_details: [],
+      uin_details: [],
+    },
+    itc_elg: {
+      itc_avl: [{ ty: 'IMPG', ...none }, { ty: 'IMPS', ...none }, { ty: 'ISRC', ...none }, { ty: 'ISD', ...none }, { ty: 'OTH', ...itc }],
+      itc_rev: [],
+      itc_net: itc,
+      itc_inelg: [],
+    },
+    inward_sup: {
+      isup_details: [
+        { ty: 'GST', inter: paise(inwardInter), intra: paise(inwardIntra) },
+        { ty: 'NONGST', inter: 0, intra: 0 },
+      ],
+    },
+  };
+};
+
+export const exportGstrJson = (kind, ctx) => {
+  const { gstData, orgGstin, addToast, period } = ctx;
+    // A return is filed for one month or quarter. A whole year (or all years) in one
+    // file would be stamped with a single month's period, so refuse it.
+    const fp = gstReturnPeriod(period);
+    if (!fp) return addToast('Choose a month or a quarter first. A GST return file is for one return period, not the whole year.', 'error');
+    let payload;
+    if (kind === 'gstr1') payload = buildGstr1Json(gstData, { orgGstin, fp });
+    else if (kind === 'gstr3b') payload = buildGstr3bJson(gstData, { orgGstin, fp });
+    else return;
+    const filename = `${kind === 'gstr1' ? 'GSTR1' : 'GSTR3B'}_${orgGstin || 'NA'}_${fp}.json`;
 
     try {
       const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -291,7 +295,8 @@ export const exportGstrJson = (kind, ctx) => {
       a.download = filename;
       a.click();
       URL.revokeObjectURL(url);
-      addToast(`${kind.toUpperCase()} JSON downloaded`, 'success');
+      addToast(`${kind.toUpperCase()} JSON for ${gstPeriodLabel(period)} downloaded`, 'success');
+      if (kind === 'gstr1') findGstr1Issues(gstData).forEach((issue) => addToast(`Check before uploading. ${issue}`, 'info'));
     } catch (err) {
       console.error(err);
       addToast(`Failed to export ${kind.toUpperCase()} JSON`, 'error');
