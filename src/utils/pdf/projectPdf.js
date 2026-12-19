@@ -3,7 +3,7 @@ import jsPDF from "jspdf";
 import { notify } from '../toast';
 import autoTable from "jspdf-autotable";
 import * as XLSX from "@e965/xlsx";
-import { formatCurrencyPDF, getLogisticsLines, calculateLEDSignalPorts, getProjectGSTBreakdown, getProjectGrandTotal, getLogHours, getHourlyRateForDate, fmtDate } from "../helpers";
+import { formatCurrencyPDF, getLogisticsLines, calculateLEDSignalPorts, getProjectGSTBreakdown, getProjectGrandTotal, getPackageGstSummary, getLogHours, getHourlyRateForDate, fmtDate } from "../helpers";
 import { LOGISTICS_TYPES } from "../constants";
 import { computeChallanValue, getChallanOverride, getConsignee, isReturnable } from "../challan";
 import {
@@ -253,7 +253,7 @@ export const generateQuotationPDF = async (ctx) => {
         data.push({}); // Spacer
         data.push({ 'Item Description': 'Package Cost (excl. GST)', 'Amount': totals.package_cost });
         data.push({
-            'Item Description': `GST (${selectedProject.package_cost_gst ?? 18}%)`, 'Amount': totals.total_revenue - totals.package_cost
+            'Item Description': getPackageGstSummary(selectedProject).label, 'Amount': totals.total_revenue - totals.package_cost
         });
     } else {
         (selectedProject.items || []).forEach((item, idx) => {
@@ -696,6 +696,9 @@ export const generateQuotationPDF = async (ctx) => {
       const snapshotItems = piData.items_snapshot || [];
       const snapshotLogistics = piData.logistics_snapshot || {};
       const usePkgCost = piData.package_cost && piData.package_cost > 0;
+      // Same GST the tax invoice will carry: the package split over the rates of
+      // the items and logistics it covers, as they stood when the proforma was made.
+      const pkgSummary = getPackageGstSummary({ package_cost: piData.package_cost, package_cost_gst: piData.package_cost_gst, items: snapshotItems, logistics_costs: snapshotLogistics });
       let tableBody = [];
       let grandTotal = 0;
 
@@ -703,8 +706,7 @@ export const generateQuotationPDF = async (ctx) => {
         snapshotItems.forEach((item, idx) => {
           tableBody.push([idx + 1, item.item_name + (item.description ? `\n(${item.description})` : ''), item.qty, item.days, '—', '—', 'Included']);
         });
-        const pkgGst = (piData.package_cost * (piData.package_cost_gst ?? 18)) / 100;
-        grandTotal = piData.package_cost + pkgGst;
+        grandTotal = pkgSummary.total;
       } else {
         snapshotItems.forEach((item, idx) => {
           tableBody.push([idx + 1, item.item_name + (item.description ? `\n(${item.description})` : ''), item.qty, item.days, formatCurrencyPDF(item.rate), `${item.gst_rate}%`, formatCurrencyPDF(item.total)]);
@@ -736,10 +738,9 @@ export const generateQuotationPDF = async (ctx) => {
       // Totals summary
       let summaryBody;
       if (usePkgCost) {
-        const pkgGst = (piData.package_cost * (piData.package_cost_gst ?? 18)) / 100;
         summaryBody = [
           ['Package Cost (excl. GST)', formatCurrencyPDF(piData.package_cost)],
-          [`GST (${piData.package_cost_gst ?? 18}%)`, formatCurrencyPDF(pkgGst)],
+          [pkgSummary.label, formatCurrencyPDF(pkgSummary.gst)],
           ['Grand Total', formatCurrencyPDF(grandTotal)]
         ];
       } else {

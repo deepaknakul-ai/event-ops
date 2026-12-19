@@ -141,6 +141,30 @@ export const getProjectNetTotal = (project) => {
   return round2(equipment + logistics);
 };
 
+/**
+ * GST on a package-priced project: the ONE figure every screen, document and the
+ * books use. The package price is split over the GST rates of the items and
+ * logistics underneath it (getProjectGSTBreakdown), which is what the tax invoice
+ * is raised for. The flat package GST % applies only when nothing sits underneath.
+ * Charging the flat % elsewhere made the proforma, the quote page and the books
+ * disagree with the invoice for any package that carries a 0% or 5% line.
+ *
+ * Returns { taxable, gst, total, slabs: [{ rate, taxable, gst }], label }.
+ */
+export const getPackageGstSummary = (project) => {
+  const pkg = parseFloat(project && project.package_cost);
+  if (!(pkg > 0)) return { taxable: 0, gst: 0, total: 0, slabs: [], label: 'GST' };
+  const bd = getProjectGSTBreakdown(project, '', '');
+  const slabs = bd.items.map((i) => ({ rate: i.gstRate, taxable: round2(i.taxable), gst: round2(i.cgstAmt + i.sgstAmt + i.igstAmt) }));
+  return {
+    taxable: round2(bd.totals.taxable),
+    gst: round2(bd.totals.cgstAmt + bd.totals.sgstAmt + bd.totals.igstAmt),
+    total: round2(bd.totals.total),
+    slabs,
+    label: slabs.length === 1 ? `GST (${slabs[0].rate}%)` : 'GST (rate-wise)',
+  };
+};
+
 // H-15 fix: Sum stored item.gst_amount instead of returning 0 for equipment.
 // Equipment items are stored with explicit gst_rate + gst_amount per item.
 export const getProjectGST = (project) => {

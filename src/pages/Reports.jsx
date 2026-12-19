@@ -8,7 +8,7 @@ import { FileText, Mail, MessageCircle, TrendingUp, AlertCircle } from 'lucide-r
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import * as XLSX from '@e965/xlsx';
-import { formatCurrency, getProjectGrandTotal, getProjectGST, getFinancialYear, getEffectivePOCost, getProjectGSTBreakdown, getGSTR1Category, fmtDate, round2, isProjectInvoiced, sumLogisticsRecord, isActiveTaxInvoice } from '../utils/helpers';
+import { formatCurrency, getProjectGrandTotal, getProjectGST, getFinancialYear, getEffectivePOCost, getProjectGSTBreakdown, getPackageGstSummary, getGSTR1Category, fmtDate, round2, isProjectInvoiced, sumLogisticsRecord, isActiveTaxInvoice } from '../utils/helpers';
 import { GST_STATE_CODES } from '../utils/constants';
 import { purchaseGstSplit } from '../utils/aiAccountant';
 import { can } from '../utils/permissions';
@@ -812,12 +812,12 @@ const Reports = ({
 
         if (hasPackageCost) {
             // Use package cost as the sole revenue
-            const gstRate = selectedProject.package_cost_gst ?? 18;
-            const gstAmount = (selectedProject.package_cost * gstRate) / 100;
-            totalRevenue = selectedProject.package_cost + gstAmount;
+            // Same GST as the tax invoice (rate-wise), not a flat package rate.
+            const pkg = getPackageGstSummary(selectedProject);
+            totalRevenue = pkg.total;
             revenueItems = [
-                { Section: 'REVENUE', Item: 'Package Cost (Excl. GST)', Amount: selectedProject.package_cost },
-                { Section: 'REVENUE', Item: `GST (${gstRate}%)`, Amount: gstAmount }
+                { Section: 'REVENUE', Item: 'Package Cost (Excl. GST)', Amount: pkg.taxable },
+                { Section: 'REVENUE', Item: pkg.label, Amount: pkg.gst }
             ];
         } else {
             // Calculate from items and logistics

@@ -148,12 +148,13 @@ const getProjectRevenue = (project, taxInvoiceForProject) => {
     return { taxable, gst, total, source: 'tax_invoice' };
   }
 
-  // Level 2: Package cost on the project
+  // Level 2: Package cost on the project — at the figure the tax invoice will be
+  // raised for (rate-wise over what the package covers), not a flat package rate.
   if (project.package_cost && parseFloat(project.package_cost) > 0) {
-    const base = round2(parseFloat(project.package_cost));
-    const gstRate = parseFloat(project.package_cost_gst != null ? project.package_cost_gst : 18);
-    const gst = round2(base * (gstRate / 100));
-    return { taxable: base, gst, total: round2(base + gst), source: 'package_cost' };
+    // Required here, not at the top: client-billing.cjs itself requires this file.
+    const { getPackageGstSummary } = require('./client-billing.cjs');
+    const pkg = getPackageGstSummary(project);
+    return { taxable: pkg.taxable, gst: pkg.gst, total: pkg.total, source: 'package_cost' };
   }
 
   // Level 1: Itemised cost (items + logistics) — GST summed PER LINE (respects 0%
@@ -487,30 +488,44 @@ const buildAccountingSnapshot = ({
     return v !== 'rejected' && v !== 'cancelled' && v !== 'voided' && v !== 'void' && v !== 'draft';
   };
 
-  // Build index of purchase invoices by linked PO id for cost precedence lookup
-  const piByLinkedPO = {};
+  // Every active vendor invoice is posted from the invoice itself, whether or not
+  // it is linked to a purchase order. The link does two things only: it tells us
+  // which project the cost belongs to, and it stops the purchase order's own
+  // (estimated) figure being posted as well. Posting a linked invoice through the
+  // purchase order instead lost it whenever the order was cancelled, the project
+  // was not yet running, or a second invoice was linked to the same order.
+  //
+  // A link holds the order's own id; older links hold `${projectId}::${po_no}`.
+  const poByLinkKey = {};
+  projects.forEach((project) => {
+    (project.purchase_orders || []).forEach((po) => {
+      if (!po) return;
+      const hit = { po, project };
+      if (po.po_no) poByLinkKey[`${project.id}::${po.po_no}`] = hit;
+      if (po.id) poByLinkKey[po.id] = hit;
+    });
+  });
+  const invoicedPOKeys = new Set();
   purchaseInvoices.forEach((pi) => {
-    if (pi.linked_po_id && ACTIVE_PURCHASE_INVOICE_STATUSES(pi.status)) piByLinkedPO[pi.linked_po_id] = pi;
+    if (pi.linked_po_id && ACTIVE_PURCHASE_INVOICE_STATUSES(pi.status)) invoicedPOKeys.add(pi.linked_po_id);
   });
 
-  // PURCHASE BOOK: Purchase Invoices are Level 3 (highest priority for outsourcing)
-  // Only include standalone purchase invoices that are NOT linked to any PO.
-  // Linked ones will be handled via the PO-based outsourcing logic below.
+  // PURCHASE BOOK: one row per active purchase invoice.
   const purchaseBookFromPI = purchaseInvoices
     .filter((row) => ACTIVE_PURCHASE_INVOICE_STATUSES(row.status))
-    .filter((row) => !row.linked_po_id)  // Exclude linked ones — handled in outsourcing
     .filter((row) => inFY(row.invoice_date))
     .map((row) => {
       const taxable = round2(row.amount || 0);
       const gst = round2(row.gst_amount || 0);
       const total = round2(taxable + gst);
+      const link = (row.linked_po_id && poByLinkKey[row.linked_po_id]) || null;
       return {
         id: row.id,
         date: row.invoice_date,
         fy: getFYFromDate(row.invoice_date),
-        invoiceNo: row.pi_no,
-        vendorId: row.vendor_id,
-        vendorName: row.vendor_name,
+        invoiceNo: row.pi_no || `PI-${row.id}`,
+        vendorId: row.vendor_id || (link ? link.po.vendor_id : undefined),
+        vendorName: row.vendor_name || (link ? link.po.vendor_name : undefined),
         type: row.type || 'Service',
         taxable,
         gst,
@@ -520,17 +535,19 @@ const buildAccountingSnapshot = ({
         supplyType: String(row.supply_type || 'unknown'),
         status: row.status || 'Pending',
         mode: normalizeMode(row.purchase_mode),
-        remarks: row.remarks || '',
+        remarks: row.remarks || (link ? `Purchase Invoice for ${link.project.project_name || link.project.id}` : ''),
         costSource: 'purchase_invoice',
-        // C-3: standalone PIs may carry an explicit project link.
-        projectId: row.project_id || '',
+        // The linked order's project, else an explicit project on the invoice (C-3).
+        projectId: link ? link.project.id : (row.project_id || ''),
+        projectName: link ? (link.project.project_name || '') : '',
       };
     })
     .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
 
   // ═══════════════════════════════════════════════════════════════════
   // OUTSOURCING COST: 3-Tier Precedence per vendor per project
-  //   Tier 3 (highest): Vendor Invoice (po.vendor_invoice or standalone PI linked to PO)
+  //   Tier 3 (highest): Vendor Invoice (a purchase invoice linked to the PO — posted
+  //                     above from the invoice itself — or po.vendor_invoice)
   //   Tier 2: PO cost (package_cost > itemised PO cost)
   //   Tier 1 (lowest): Allocation cost (from vendor_allocations)
   //
@@ -539,9 +556,6 @@ const buildAccountingSnapshot = ({
   //   - Else if PO exists → use PO cost ONLY
   //   - Else if allocation exists → use allocation cost ONLY
   // ═══════════════════════════════════════════════════════════════════
-
-  // Index: standalone purchase invoices linked to POs
-  // (used inside the PO loop via piByLinkedPO lookup)
 
   const outsourcingFromProjects = [];
 
@@ -555,24 +569,18 @@ const buildAccountingSnapshot = ({
       (project.purchase_orders || []).forEach((po) => {
         if (!po || po.status === 'Cancelled') return;
 
-        // H-5: match a linked PI by stable po.id first, then fall back to the
-        // legacy `${projectId}::${po_no}` composite key for older data.
-        const stableKey = po.id || '';
-        const compositeKey = `${project.id}::${po.po_no}`;
-        const linkedPI = (stableKey && piByLinkedPO[stableKey])
-          || piByLinkedPO[compositeKey]
-          || null;
+        // A vendor invoice linked to this order (by its id, or the older
+        // `${projectId}::${po_no}` key) is already in the purchase book.
+        if ((po.id && invoicedPOKeys.has(po.id)) || invoicedPOKeys.has(`${project.id}::${po.po_no}`)) return;
 
-        // Determine cost using 3-tier precedence:
-        //   getOutsourcingCost checks: linkedPI → po.vendor_invoice → po.package_cost → po.itemised
-        const cost = getOutsourcingCost(po, linkedPI);
+        // Cost precedence without a linked invoice:
+        //   po.vendor_invoice → po.package_cost → po.itemised
+        const cost = getOutsourcingCost(po, null);
         if (cost.total <= 0) return;
 
         // Pick the best date: invoice date > PO date > project end date
         let entryDate;
-        if (cost.source === 'purchase_invoice' && linkedPI) {
-          entryDate = linkedPI.invoice_date;
-        } else if (cost.source === 'vendor_invoice' && po.vendor_invoice) {
+        if (cost.source === 'vendor_invoice' && po.vendor_invoice) {
           entryDate = po.vendor_invoice.invoice_date || po.vendor_invoice.received_date;
         } else {
           entryDate = po.date;
@@ -584,8 +592,6 @@ const buildAccountingSnapshot = ({
         let refNo = po.po_no || `PO-${po.id}`;
         if (cost.source === 'vendor_invoice' && po.vendor_invoice?.invoice_no) {
           refNo = `VI-${po.vendor_invoice.invoice_no} (${po.po_no})`;
-        } else if (cost.source === 'purchase_invoice' && linkedPI) {
-          refNo = linkedPI.pi_no || `PI-${linkedPI.id}`;
         }
 
         outsourcingFromProjects.push({
@@ -601,7 +607,7 @@ const buildAccountingSnapshot = ({
           total: cost.total,
           status: po.status || 'Draft',
           mode: 'Credit',
-          remarks: `${cost.source === 'vendor_invoice' ? 'Vendor Invoice' : cost.source === 'purchase_invoice' ? 'Purchase Invoice' : 'PO'} for ${project.project_name || project.id}`,
+          remarks: `${cost.source === 'vendor_invoice' ? 'Vendor Invoice' : 'PO'} for ${project.project_name || project.id}`,
           costSource: cost.source,
           projectId: project.id,
           projectName: project.project_name || '',

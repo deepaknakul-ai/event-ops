@@ -211,6 +211,30 @@ const getProjectGrandTotal = (project) => {
 // PORTED from src/utils/clientBilling.js — see that file for the full rationale.
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * GST on a package-priced project: the ONE figure every screen, document and the
+ * books use. The package price is split over the GST rates of the items and
+ * logistics underneath it (getProjectGSTBreakdown), which is what the tax invoice
+ * is raised for. The flat package GST % applies only when nothing sits underneath.
+ * Charging the flat % elsewhere made the proforma, the quote page and the books
+ * disagree with the invoice for any package that carries a 0% or 5% line.
+ *
+ * Returns { taxable, gst, total, slabs: [{ rate, taxable, gst }], label }.
+ */
+const getPackageGstSummary = (project) => {
+  const pkg = parseFloat(project && project.package_cost);
+  if (!(pkg > 0)) return { taxable: 0, gst: 0, total: 0, slabs: [], label: 'GST' };
+  const bd = getProjectGSTBreakdown(project, '', '');
+  const slabs = bd.items.map((i) => ({ rate: i.gstRate, taxable: round2(i.taxable), gst: round2(i.cgstAmt + i.sgstAmt + i.igstAmt) }));
+  return {
+    taxable: round2(bd.totals.taxable),
+    gst: round2(bd.totals.cgstAmt + bd.totals.sgstAmt + bd.totals.igstAmt),
+    total: round2(bd.totals.total),
+    slabs,
+    label: slabs.length === 1 ? `GST (${slabs[0].rate}%)` : 'GST (rate-wise)',
+  };
+};
+
 const BILLING_KIND = {
   INVOICE: 'invoice',
   PROJECT_INVOICE: 'project_invoice',
@@ -367,4 +391,5 @@ module.exports = {
   getLogisticsLines,
   getProjectGSTBreakdown,
   getProjectGrandTotal,
+  getPackageGstSummary,
 };

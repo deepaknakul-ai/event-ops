@@ -10,6 +10,8 @@ import { formatCurrency, getDaysDifference, getEffectivePOCost, getVendorBilled,
 import { generateBookInvoiceNumber } from '../utils/accounting';
 import { assertFYNotLocked } from '../utils/fyLock';
 import { can } from '../utils/permissions';
+import { gstRateOr } from '../utils/gstRate';
+import { poCancelBlocker } from '../utils/purchaseLinks';
 import { generatePurchaseOrderPDF, generateVendorAllocationPDF } from '../utils/pdf/purchaseOrderPdf';
 
 const Outsourcing = ({ projects, clients, inventory, role, currentEmpId = null, db, appId, logAction, purchaseInvoices = [], vendorPayments = [], lockedFYs = [], addToast }) => {
@@ -375,7 +377,7 @@ const Outsourcing = ({ projects, clients, inventory, role, currentEmpId = null, 
               travel_cost: vData.costs?.travel || 0,
               accommodation_cost: vData.costs?.accommodation || 0,
               misc_cost: vData.costs?.misc || 0,
-              gst_rate: vData.gst_rate || 18,
+              gst_rate: gstRateOr(vData.gst_rate), // a 0% PO stays 0% when edited or copied
               is_package: vData.is_package || false,
               // Carry the package price into the form. Omitting these left
               // poForm.package_cost at 0, so handleUpdatePO took the itemised
@@ -833,6 +835,9 @@ const Outsourcing = ({ projects, clients, inventory, role, currentEmpId = null, 
       if ((newStatus === 'Cancelled' || po.status === 'Cancelled') && !assertFYNotLocked(po.date, lockedFYs)) return;
 
       if (newStatus === 'Cancelled') {
+          // A recorded vendor invoice stays in the books; do not cancel the PO under it.
+          const blocker = poCancelBlocker(po, pId, purchaseInvoices);
+          if (blocker) return addToast(blocker, 'error');
           if (!await confirmDialog("Are you sure you want to cancel this PO? This will release the allocated inventory for re-allocation.")) return;
       }
 

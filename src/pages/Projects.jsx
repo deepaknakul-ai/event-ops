@@ -23,8 +23,9 @@ import { generateQuotationPDF as generateQuotationPDFImpl, generateQuotationExce
 import {
   calculateLEDSignalPorts, calculateWallSpecs, formatCurrency, formatCurrencyPDF,
   getDaysDifference, getFinancialYear, getFYFromDate, getProjectGrandTotal, isDateOverlap, projectOccupancyWindow, LEDTileModel, getEffectivePOCost, fmtDate, getProjectGSTBreakdown, round2,
-  getLogisticsLines, sumLogisticsRecord, getDistance, generateSecureToken, isProjectInvoiced, publicLink, getProjectNetTotal
+  getLogisticsLines, sumLogisticsRecord, getDistance, generateSecureToken, isProjectInvoiced, publicLink, getProjectNetTotal, getPackageGstSummary
 } from '../utils/helpers';
+import { gstRateOr } from '../utils/gstRate';
 import {
   buildChallanItems, challanValueError, challanValueUpdate, computeChallanValue, getChallanLimits, getChallanOverride,
   getConsignee, isReturnable, packageCostUpdate
@@ -1742,7 +1743,7 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
       // Detect LED Wall category (supports both 'LED Wall' and 'LED')
       const isLed = ['LED Wall', 'LED'].includes(item.category);
       const tileModelData = item.tile_model || item.led_spec || item.tileSpec || null;
-      setAllocationForm(p => ({ ...p, item_id: itemId, rate: item.rate_per_day || 0, gst_rate: item.gst_rate || 18, available_qty: getAvailableQty(itemId), is_led: !!isLed, tilesWide: 0, tilesHigh: 0, tileModelData }));
+      setAllocationForm(p => ({ ...p, item_id: itemId, rate: item.rate_per_day || 0, gst_rate: gstRateOr(item.gst_rate), available_qty: getAvailableQty(itemId), is_led: !!isLed, tilesWide: 0, tilesHigh: 0, tileModelData }));
     }
   };
 
@@ -3403,7 +3404,7 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
                                 e.preventDefault();
                                 const isLed = ['LED Wall', 'LED'].includes(item.category);
                                 const tileModelData = item.tile_model || item.led_spec || item.tileSpec || null;
-                                setAllocationForm(p => ({ ...p, item_id: item.id, rate: item.rate_per_day || 0, gst_rate: item.gst_rate || 18, available_qty: avail, is_led: !!isLed, tilesWide: 0, tilesHigh: 0, tileModelData }));
+                                setAllocationForm(p => ({ ...p, item_id: item.id, rate: item.rate_per_day || 0, gst_rate: gstRateOr(item.gst_rate), available_qty: avail, is_led: !!isLed, tilesWide: 0, tilesHigh: 0, tileModelData }));
                                 setItemSearchQuery('');
                                 setShowItemDropdown(false);
                               }}
@@ -4097,8 +4098,8 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
             {newProj.package_cost > 0 && (
               <div className="mt-2 p-2 bg-white rounded border border-blue-100 text-sm">
                 <div className="flex justify-between"><span className="text-slate-600">Subtotal:</span><span className="font-medium">{formatCurrency(newProj.package_cost)}</span></div>
-                <div className="flex justify-between"><span className="text-slate-600">GST ({newProj.package_cost_gst}%):</span><span className="font-medium">{formatCurrency((newProj.package_cost * newProj.package_cost_gst) / 100)}</span></div>
-                <div className="flex justify-between text-base font-bold text-blue-700 border-t mt-1 pt-1"><span>Total Revenue:</span><span>{formatCurrency(newProj.package_cost * (1 + newProj.package_cost_gst / 100))}</span></div>
+                <div className="flex justify-between"><span className="text-slate-600">{getPackageGstSummary(newProj).label}:</span><span className="font-medium">{formatCurrency(getPackageGstSummary(newProj).gst)}</span></div>
+                <div className="flex justify-between text-base font-bold text-blue-700 border-t mt-1 pt-1"><span>Total Revenue:</span><span>{formatCurrency(getPackageGstSummary(newProj).total)}</span></div>
               </div>
             )}
           </div>
@@ -4222,11 +4223,10 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
               const p = projects.find(x => x.id === id);
               if (!p) continue;
               if (p.package_cost && p.package_cost > 0) {
-                const gstRate = p.package_cost_gst ?? 18;
-                const base = p.package_cost;
-                taxable += base;
-                gstAmt += base * gstRate / 100;
-                grandTotal += base * (1 + gstRate / 100);
+                const pkg = getPackageGstSummary(p); // same GST as the invoice
+                taxable += pkg.taxable;
+                gstAmt += pkg.gst;
+                grandTotal += pkg.total;
               } else {
                 (p.items || []).forEach(i => {
                   taxable += i.amount || 0;
