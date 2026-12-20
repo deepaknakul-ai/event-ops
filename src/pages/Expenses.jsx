@@ -18,6 +18,7 @@ import { can } from '../utils/permissions';
 import { needsPartnerApproval } from '../utils/partnership';
 import { buildExpenseMaster } from '../utils/expenseMaster';
 import { localDateKey } from '../utils/expenseReview/attendance';
+import { approvalBlockReason, bulkApprovalReport } from '../utils/expenseReview/approvalChecks';
 
 // Small reusable component to show proof badge/link
 const ProofBadge = ({ proof_url }) => {
@@ -252,9 +253,8 @@ const Expenses = ({ expenses, projects, user, role, db, appId, advances = [], pa
     // C-2 / H-7 fix: Approval makes the expense post to P&L — block when its
     // FY is already locked.
     const exp = expenses.find(e => e.id === id);
-    if (exp && !assertFYNotLocked(exp.date, lockedFYs)) return;
-    if (exp?.partner_approval_status === 'pending') return notify('This expense is above the partner-approval threshold — a partner must counter-approve it on the Partnership page first.', 'error');
-    if (exp && exp.employee_id === currentEmpId && orgSettings?.firm_type === 'partnership') return notify('You cannot approve your own expense — another approver must.', 'error');
+    const block = exp && approvalBlockReason(exp, { lockedFYs, currentEmpId, orgSettings, partnership });
+    if (block) return notify(block.text, 'error');
     if (!await confirmDialog("Approve this expense?")) return;
     await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'expenses', id), { status: 'Approved', approved_by: currentEmpId || user?.uid || '', approved_at: new Date().toISOString() });
     logAction('expenses', 'approve', id, {}, 'Expense Approved');
@@ -296,42 +296,72 @@ const Expenses = ({ expenses, projects, user, role, db, appId, advances = [], pa
     logAction('expenses', 'disapprove', id, { disapproved_reason: note || '' }, 'Expense Disapproved');
   };
 
-  const handleBulkApprove = async () => {
-    if (!can(role, 'expenses', 'approve')) return notify('Access denied: insufficient permissions.', 'error');
-    if (selectedApprovalIds.length === 0) return notify('Select at least one expense.', 'error');
-    if (!await confirmDialog(`Approve ${selectedApprovalIds.length} expense(s)?`)) return;
-    await Promise.all(selectedApprovalIds.map(id => updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'expenses', id), { status: 'Approved', approved_by: currentEmpId || user?.uid || '', approved_at: new Date().toISOString() })));
-    selectedApprovalIds.forEach(id => logAction('expenses', 'approve', id, {}, 'Expense Approved'));
-    setSelectedApprovalIds([]);
+  const expenseRef = (id) => doc(db, 'artifacts', appId, 'public', 'data', 'expenses', id);
+
+  // Runs the writes; returns the ids that saved (logged) and how many failed.
+  const writeAll = async (ids, data, action, logData, label) => {
+    const results = await Promise.allSettled(ids.map(id => updateDoc(expenseRef(id), data)));
+    const done = [];
+    results.forEach((r, i) => {
+      if (r.status === 'fulfilled') { done.push(ids[i]); logAction('expenses', action, ids[i], logData, label); }
+    });
+    return { done, failed: ids.length - done.length };
   };
 
-  const handleBulkClarify = async () => {
-    if (!can(role, 'expenses', 'approve')) return notify('Access denied: insufficient permissions.', 'error');
-    if (selectedApprovalIds.length === 0) return notify('Select at least one expense.', 'error');
+  const handleBulkApprove = async (ids) => {
+    if (!can(role, 'expenses', 'approve')) { notify('Access denied: insufficient permissions.', 'error'); return []; }
+    if (!ids || ids.length === 0) { notify('Select at least one expense.', 'error'); return []; }
+    const approvable = [];
+    const skipped = [];
+    ids.forEach(id => {
+      const exp = expenses.find(e => e.id === id);
+      if (!exp) return;
+      const block = approvalBlockReason(exp, { lockedFYs, currentEmpId, orgSettings, partnership });
+      if (block) skipped.push(block.code); else approvable.push(exp);
+    });
+    if (approvable.length === 0) {
+      notify(bulkApprovalReport({ approved: 0, skipped, failed: 0 }), 'error');
+      return [];
+    }
+    const total = approvable.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+    const skipNote = skipped.length > 0 ? ` ${skipped.length} will be skipped.` : '';
+    if (!await confirmDialog(`Approve ${approvable.length} expense(s) · ${formatCurrency(total)}?${skipNote}`)) return [];
+    const { done, failed } = await writeAll(approvable.map(e => e.id),
+      { status: 'Approved', approved_by: currentEmpId || user?.uid || '', approved_at: new Date().toISOString() },
+      'approve', {}, 'Expense Approved');
+    notify(bulkApprovalReport({ approved: done.length, skipped, failed }), failed > 0 ? 'error' : 'success');
+    return done;
+  };
+
+  const handleBulkClarify = async (ids) => {
+    if (!can(role, 'expenses', 'approve')) { notify('Access denied: insufficient permissions.', 'error'); return []; }
+    if (!ids || ids.length === 0) { notify('Select at least one expense.', 'error'); return []; }
     const note = await promptDialog('Request clarification (required):');
-    if (!note) return;
-    if (!await confirmDialog(`Request clarification for ${selectedApprovalIds.length} expense(s)?`)) return;
-    await Promise.all(selectedApprovalIds.map(id => updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'expenses', id), {
-      status: 'Clarification',
-      clarification_request: note,
-      clarification_requested_at: new Date().toISOString()
-    })));
-    selectedApprovalIds.forEach(id => logAction('expenses', 'clarify', id, { clarification_request: note }, 'Clarification Requested'));
-    setSelectedApprovalIds([]);
+    if (!note) return [];
+    if (!await confirmDialog(`Request clarification for ${ids.length} expense(s)?`)) return [];
+    const { done, failed } = await writeAll(ids,
+      { status: 'Clarification', clarification_request: note, clarification_requested_at: new Date().toISOString() },
+      'clarify', { clarification_request: note }, 'Clarification Requested');
+    if (failed > 0) notify(`${failed} could not be saved.`, 'error');
+    return done;
   };
 
-  const handleBulkDisapprove = async () => {
-    if (!can(role, 'expenses', 'approve')) return notify('Access denied: insufficient permissions.', 'error');
-    if (selectedApprovalIds.length === 0) return notify('Select at least one expense.', 'error');
+  const handleBulkDisapprove = async (ids) => {
+    if (!can(role, 'expenses', 'approve')) { notify('Access denied: insufficient permissions.', 'error'); return []; }
+    if (!ids || ids.length === 0) { notify('Select at least one expense.', 'error'); return []; }
     const note = await promptDialog('Disapprove reason (optional):');
-    if (!await confirmDialog(`Disapprove ${selectedApprovalIds.length} expense(s)?`)) return;
-    await Promise.all(selectedApprovalIds.map(id => updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'expenses', id), {
-      status: 'Disapproved',
-      disapproved_reason: note || '',
-      disapproved_at: new Date().toISOString()
-    })));
-    selectedApprovalIds.forEach(id => logAction('expenses', 'disapprove', id, { disapproved_reason: note || '' }, 'Expense Disapproved'));
-    setSelectedApprovalIds([]);
+    if (!await confirmDialog(`Disapprove ${ids.length} expense(s)?`)) return [];
+    const { done, failed } = await writeAll(ids,
+      { status: 'Disapproved', disapproved_reason: note || '', disapproved_at: new Date().toISOString() },
+      'disapprove', { disapproved_reason: note || '' }, 'Expense Disapproved');
+    if (failed > 0) notify(`${failed} could not be saved.`, 'error');
+    return done;
+  };
+
+  // Old approvals screen (removed in Task 6): run the handler, then clear the ids that were changed.
+  const runOldBulk = async (handler) => {
+    const done = await handler(selectedApprovalIds);
+    if (done.length > 0) setSelectedApprovalIds(selectedApprovalIds.filter(id => !done.includes(id)));
   };
 
   const handleSubmitClarification = async (exp) => {
@@ -909,9 +939,9 @@ const Expenses = ({ expenses, projects, user, role, db, appId, advances = [], pa
               {approvalsStatusTab === 'Pending' && (
               <div className="flex flex-wrap items-center gap-2">
                 <div className="text-sm text-slate-600">Selected: {selectedApprovalIds.length}</div>
-                <button onClick={handleBulkApprove} className="rounded bg-green-600 px-3 py-1.5 text-sm text-white hover:bg-green-700">Approve Selected</button>
-                <button onClick={handleBulkClarify} className="rounded bg-amber-600 px-3 py-1.5 text-sm text-white hover:bg-amber-700">Clarify Selected</button>
-                <button onClick={handleBulkDisapprove} className="rounded bg-red-600 px-3 py-1.5 text-sm text-white hover:bg-red-700">Disapprove Selected</button>
+                <button onClick={() => runOldBulk(handleBulkApprove)} className="rounded bg-green-600 px-3 py-1.5 text-sm text-white hover:bg-green-700">Approve Selected</button>
+                <button onClick={() => runOldBulk(handleBulkClarify)} className="rounded bg-amber-600 px-3 py-1.5 text-sm text-white hover:bg-amber-700">Clarify Selected</button>
+                <button onClick={() => runOldBulk(handleBulkDisapprove)} className="rounded bg-red-600 px-3 py-1.5 text-sm text-white hover:bg-red-700">Disapprove Selected</button>
               </div>
               )}
             {/* Mobile card layout for approvals */}
