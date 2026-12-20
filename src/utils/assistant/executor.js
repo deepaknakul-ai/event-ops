@@ -7,6 +7,7 @@
 // RBAC checks.
 
 import { getProjectGrandTotal, getEffectivePOCost, isProjectInvoiced, sumLogisticsRecord } from '../helpers';
+import { vendorAccount, vendorOpening } from '../vendorAccount';
 
 // Fallback to stored totals when items/logistics are not present in memory
 // (e.g. legacy or import-sourced projects). getProjectGrandTotal does the
@@ -536,24 +537,28 @@ function expensesApprove(ctx, employeeName) {
 function paymentsPending(ctx) {
   return clientOutstanding(ctx); // same view
 }
+// What each vendor is owed, by the same rule as the Clients, Outsourcing and
+// Finance screens (../vendorAccount): vendor invoices in force, plus purchase
+// orders not yet invoiced on jobs that are running or finished, plus the
+// opening balance, less payments.
 function vendorPayments(ctx) {
-  const agg = new Map();
-  (ctx.purchaseInvoices || []).forEach((i) => {
-    if (i.include_in_ledger === false) return;
-    const key = i.vendor_id || 'unknown';
-    const cur = agg.get(key) || { id: key, name: '—', billed: 0, paid: 0 };
-    const vendor = (ctx.clients || []).find((c) => c.id === i.vendor_id);
-    if (vendor) cur.name = vendor.name;
-    cur.billed += (Number(i.amount) || 0) + (Number(i.gst_amount) || 0);
-    agg.set(key, cur);
-  });
+  const paidBy = new Map();
   (ctx.vendorPayments || []).forEach((p) => {
-    const key = p.vendor_id || 'unknown';
-    const cur = agg.get(key);
-    if (cur) cur.paid += Number(p.amount) || 0;
+    if (!p || !p.vendor_id) return;
+    paidBy.set(p.vendor_id, (paidBy.get(p.vendor_id) || 0) + (Number(p.amount) || 0));
   });
-  const rows = Array.from(agg.values())
-    .map((r) => ({ ...r, due: r.billed - r.paid }))
+  const rows = (ctx.clients || [])
+    .filter((c) => c && (c.type === 'Vendor' || c.type === 'Both'))
+    .map((c) => {
+      const acc = vendorAccount({
+        vendorId: c.id,
+        projects: ctx.projects || [],
+        purchaseInvoices: ctx.purchaseInvoices || [],
+        paid: paidBy.get(c.id) || 0,
+        opening: vendorOpening(c),
+      });
+      return { id: c.id, name: c.name || '—', billed: acc.owed, paid: acc.paid, due: acc.balance };
+    })
     .filter((r) => r.due > 0.01)
     .sort((a, b) => b.due - a.due);
   const total = rows.reduce((s, r) => s + r.due, 0);
@@ -563,7 +568,7 @@ function vendorPayments(ctx) {
     subtitle: `Total payable: ${fmtINR(total)}`,
     columns: [
       { key: 'name', label: 'Vendor' },
-      { key: 'billed', label: 'Billed', fmt: 'money' },
+      { key: 'billed', label: 'Owed for jobs', fmt: 'money' },
       { key: 'paid', label: 'Paid', fmt: 'money' },
       { key: 'due', label: 'Due', fmt: 'money' },
     ],

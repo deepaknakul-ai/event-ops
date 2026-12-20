@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { vendorAccount, vendorOpening, vendorLinesByJob } from '../src/utils/vendorAccount.js';
+import { vendorAccount, vendorOpening, vendorLinesByJob, vendorLedgerRows } from '../src/utils/vendorAccount.js';
 import { buildAccountingSnapshot } from '../src/utils/accounting.js';
 
 // Audit finding 75: what a vendor is owed was worked out differently on the
@@ -189,5 +189,53 @@ describe('lines grouped by job', () => {
     ]);
     expect(groups.reduce((s, g) => s + g.owed, 0)).toBe(acc.owed);
     expect(groups.reduce((s, g) => s + g.planned, 0)).toBe(acc.planned);
+  });
+});
+
+// The public ledger link, the vendor portal and the Reports ledgers used a rule of
+// their own: a vendor invoice counted only when "Take in Ledger" was ticked, and
+// every purchase order counted, started job or not. They now print the same
+// lines the account above is made of.
+describe('ledger rows for a vendor', () => {
+  const rowsOf = (input) => vendorLedgerRows(vendorAccount({ vendorId: V, paid: 0, ...input }).lines);
+
+  it('a vendor invoice is a row whether or not "Take in Ledger" was ticked', () => {
+    const { rows } = rowsOf({ projects: [job()], purchaseInvoices: [pi({ amount: 50000, gst_amount: 9000, include_in_ledger: false, invoice_ref: 'SC/77', description: 'Extra speakers', party_company_id: 'b2' })] });
+    expect(rows).toEqual([{ kind: 'invoice', tag: 'PI', date: '2026-06-20', desc: 'PI: PI-1 — Extra speakers', amount: 59000, invoice_status: 'Verified', invoice_no: 'SC/77', invoice_date: '2026-06-20', party_company_id: 'b2' }]);
+  });
+
+  it('a linked vendor invoice names its purchase order and takes its place', () => {
+    const { rows } = rowsOf({ projects: [job({ purchase_orders: [po()] })], purchaseInvoices: [pi({ status: 'Pending', linked_po_id: 'po1' })] });
+    expect(rows.map((r) => [r.tag, r.desc, r.amount, r.invoice_status, r.invoice_no])).toEqual([['PI', 'PI: PI-1 (PO PO-1) — Show 1', 236000, 'Pending', 'PI-1']]);
+  });
+
+  it('a purchase order not yet invoiced on a running job is a row, dated as the order', () => {
+    const { rows, planned } = rowsOf({ projects: [job({ party_company_id: 'b1', purchase_orders: [po()] })], purchaseInvoices: [] });
+    expect(rows).toEqual([{ kind: 'po', tag: 'PO', date: '2026-06-18', desc: 'PO: PO-1 — Show 1 (not yet invoiced)', amount: 354000, invoice_status: null, invoice_no: null, invoice_date: null, party_company_id: 'b1' }]);
+    expect(planned).toEqual([]);
+  });
+
+  it('a purchase order for a job not started, and an allocation with no order, are kept apart as plans', () => {
+    const projects = [job({ status: 'Confirmed', party_company_id: 'b1', purchase_orders: [po()], vendor_allocations: [alloc()] })];
+    const { rows, planned } = rowsOf({ projects, purchaseInvoices: [] });
+    expect(rows).toEqual([]);
+    expect(planned).toEqual([
+      { origin: 'po', date: '2026-06-18', desc: 'PO: PO-1 — Show 1', amount: 354000, party_company_id: 'b1' },
+      { origin: 'allocation', date: '', desc: 'Lights — Show 1', amount: 59000, party_company_id: 'b1' },
+    ]);
+  });
+
+  it('an invoice kept on the order the old way is a row under its own number and date', () => {
+    const old = po({ vendor_invoice: { invoice_no: 'V/90', invoice_date: '2026-06-22', status: 'Verified', base_amount: 250000, gst_amount: 45000, total_amount: 295000 } });
+    const { rows } = rowsOf({ projects: [job({ purchase_orders: [old] })], purchaseInvoices: [] });
+    expect(rows.map((r) => [r.tag, r.date, r.desc, r.amount, r.invoice_no])).toEqual([['PI', '2026-06-22', 'PI: V/90 (PO PO-1) — Show 1', 295000, 'V/90']]);
+  });
+
+  it('the rows add up to what is owed', () => {
+    const projects = [job({ purchase_orders: [po(), po({ id: 'po3', po_no: 'PO-3', amount: 118000, subtotal: 100000, gst_amount: 18000 })], vendor_allocations: [alloc()] })];
+    const acc = vendorAccount({ vendorId: V, projects, purchaseInvoices: [pi({ linked_po_id: 'po1' }), pi({ id: 'pi2', pi_no: 'PI-2', amount: 50000, gst_amount: 9000 })], paid: 0 });
+    const { rows, planned } = vendorLedgerRows(acc.lines);
+    expect(rows.reduce((s, r) => s + r.amount, 0)).toBe(acc.owed);
+    expect(planned.reduce((s, r) => s + r.amount, 0)).toBe(acc.planned);
   });
 });

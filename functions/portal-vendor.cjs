@@ -6,12 +6,17 @@
  * used to look only at projects where the party was the CLIENT, so a vendor saw
  * "Job Value 0" and a negative balance. Pure functions, no Firestore.
  */
+const { vendorAccount } = require('./vendor-account.cjs');
+
 const round2 = (v) => Math.round((Number(v || 0) + Number.EPSILON) * 100) / 100;
 
 /**
- * Every project reduced to the two lists a vendor's jobs come from. Money is
- * read from the sibling when it has it, else from the (not yet scrubbed) base
- * doc. NOTHING else from the owning client's project is carried through.
+ * Every project reduced to what a vendor's account is worked out from: its id
+ * and status (an order counts as owed only once the job is running or finished)
+ * and the two lists the vendor's jobs come from. Money is read from the sibling
+ * when it has it, else from the (not yet scrubbed) base doc. NOTHING else from
+ * the owning client's project is carried through, and none of this leaves the
+ * server: only buildVendorPortal's result does.
  * @param {Array<{id:string, data:object}>} projectDocs
  * @param {Array<{id:string, data:object}>} finDocs  project_financials siblings
  */
@@ -21,30 +26,46 @@ function vendorProjectsFrom(projectDocs, finDocs) {
     const base = d.data || {};
     const sib = finById.get(d.id) || {};
     return {
+      id: d.id,
       project_name: base.project_name || '',
+      status: base.status || '',
       purchase_orders: sib.purchase_orders || base.purchase_orders || [],
       vendor_allocations: sib.vendor_allocations || base.vendor_allocations || [],
     };
   });
 }
 
-/** What one purchase order comes to. Mirrors helpers.getEffectivePOCost: an
- *  Accepted/Verified vendor invoice wins over the committed PO price. */
-function poAmount(po) {
-  const pis = po.purchase_invoice_summary;
-  if (pis && (pis.status === 'Verified' || pis.status === 'Accepted') && Number(pis.total || 0) > 0) return Number(pis.total);
-  const inv = po.vendor_invoice;
-  if (inv && (inv.status === 'Accepted' || inv.status === 'Verified') && Number(inv.total_amount || 0) > 0) return Number(inv.total_amount);
-  if (Number(po.package_cost || 0) > 0) {
-    const base = Number(po.package_cost);
-    const gst = po.gst_amount != null ? Number(po.gst_amount) : base * (Number(po.package_cost_gst != null ? po.package_cost_gst : 0) / 100);
-    return base + gst;
+/** How one line of the vendor's account reads to the vendor. */
+function jobFromLine(l) {
+  const po = l.poNo ? `PO ${l.poNo}` : 'Purchase order';
+  let item;
+  let state;
+  if (l.kind === 'invoice') {
+    item = `Invoice ${l.invoiceRef || l.invoiceNo}${l.poNo ? ` (PO ${l.poNo})` : ''}`.replace('  ', ' ').trim();
+    state = 'invoiced';
+  } else if (l.kind === 'po') {
+    item = `${po} (not yet invoiced)`;
+    state = 'not_invoiced';
+  } else if (l.origin === 'allocation') {
+    item = `${l.about} (planned, no purchase order yet)`;
+    state = 'planned';
+  } else {
+    item = `${po} (job not started, not payable yet)`;
+    state = 'planned';
   }
-  return Number(po.amount || 0);
+  return { project: l.projectName || '', item, amount: l.total, state };
 }
 
 /**
- * The vendor block of the portal: jobs, job value, paid and what is still owed.
+ * The vendor block of the portal: jobs, what is owed, paid and the balance.
+ *
+ * What is owed follows the books' rule (functions/vendor-account.cjs, the port
+ * of src/utils/vendorAccount.js), the same one the Clients, Outsourcing and
+ * Finance screens and the public ledger link use:
+ *   - every vendor invoice in force, linked to a purchase order or not;
+ *   - a purchase order with no vendor invoice, once its job is running or done;
+ *   - an order for a job not started, and an allocation with no order, are
+ *     listed as planned and are NOT in `billed` or `balance`.
  *
  * `foldLedger` adds the party's opening balance and journal entries (a credit
  * means we owe the vendor more, a debit less). Pass it for a party that is ONLY
@@ -52,26 +73,10 @@ function poAmount(po) {
  * portal already nets those entries on the client side; folding them here too
  * would count them twice.
  *
- * @param {{projects:Array, vendorId:string, paid?:number, journalRows?:Array, openingBalance?:object|null, foldLedger?:boolean}} input
+ * @param {{projects:Array, purchaseInvoices?:Array, vendorId:string, paid?:number, journalRows?:Array, openingBalance?:object|null, foldLedger?:boolean}} input
  */
-function buildVendorPortal({ projects = [], vendorId, paid = 0, journalRows = [], openingBalance = null, foldLedger = false } = {}) {
-  const jobs = [];
-  let billed = 0;
-  (projects || []).forEach((p) => {
-    if (!p) return;
-    (p.purchase_orders || []).forEach((po) => {
-      if (!po || po.vendor_id !== vendorId || po.status === 'Cancelled') return;
-      const amount = round2(poAmount(po));
-      jobs.push({ project: p.project_name || '', item: po.po_no ? `PO ${po.po_no}` : 'Purchase Order', amount });
-      billed += amount;
-    });
-    (p.vendor_allocations || []).forEach((a) => {
-      if (!a || a.vendor_id !== vendorId || a.po_id) return; // PO-linked: counted above
-      const amount = round2(a.tax_amount != null ? a.tax_amount : (a.amount || 0));
-      jobs.push({ project: p.project_name || '', item: a.item_name || '', amount });
-      billed += amount;
-    });
-  });
+function buildVendorPortal({ projects = [], purchaseInvoices = [], vendorId, paid = 0, journalRows = [], openingBalance = null, foldLedger = false } = {}) {
+  const acc = vendorAccount({ vendorId, projects: projects || [], purchaseInvoices: purchaseInvoices || [], paid });
 
   let credit = 0;
   let debit = 0;
@@ -79,14 +84,16 @@ function buildVendorPortal({ projects = [], vendorId, paid = 0, journalRows = []
     if (openingBalance) { credit += Number(openingBalance.credit) || 0; debit += Number(openingBalance.debit) || 0; }
     (journalRows || []).forEach((j) => { credit += Number(j && j.credit) || 0; debit += Number(j && j.debit) || 0; });
   }
-  billed = round2(billed);
   return {
-    jobs,
-    billed,
-    paid: round2(paid),
-    balance: round2(billed - Number(paid || 0) + credit - debit),
+    jobs: acc.lines.map(jobFromLine),
+    billed: acc.owed,
+    invoiced: acc.invoiced,
+    notInvoiced: acc.notInvoiced,
+    planned: acc.planned,
+    paid: acc.paid,
+    balance: round2(acc.owed - acc.paid + credit - debit),
     adjustments: { credit: round2(credit), debit: round2(debit) },
   };
 }
 
-module.exports = { vendorProjectsFrom, buildVendorPortal, poAmount };
+module.exports = { vendorProjectsFrom, buildVendorPortal };

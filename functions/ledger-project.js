@@ -127,6 +127,38 @@ function selectVendorProjectPOs(finDocs, cid, clientPids) {
 }
 
 /**
+ * The jobs a vendor has purchase orders on, for the EXTERNAL ledger link: each
+ * job's id, name and STATUS with ONLY this vendor's own orders. The status is
+ * needed because an order counts as owed only once its job is running or
+ * finished (src/utils/vendorAccount.js). Orders are read from the gated
+ * project_financials sibling, else from a not-yet-scrubbed base doc. Nothing
+ * else from the owning client's job is carried through, and jobs the party
+ * owns as a client are left out (their orders come via the client path).
+ * @param {Array<{id:string, data:object}>} projectDocs
+ * @param {Array<{id:string, data:object}>} finDocs  project_financials siblings
+ * @param {string} cid  this party's id
+ * @param {Set<string>|string[]} clientPids  project ids the party owns as client
+ * @returns {Array<{id:string, project_name:string, status:string, party_company_id:string, purchase_orders:Array<object>}>}
+ */
+function vendorLedgerProjects(projectDocs, finDocs, cid, clientPids) {
+  const finById = new Map((Array.isArray(finDocs) ? finDocs : []).map((d) => [d.id, (d && d.data) || {}]));
+  const meta = new Map();
+  const input = (Array.isArray(projectDocs) ? projectDocs : []).filter((d) => d && d.id).map((d) => {
+    const base = d.data || {};
+    const sib = finById.get(d.id) || {};
+    meta.set(d.id, { project_name: base.project_name || '', status: base.status || '' });
+    return { id: d.id, data: { purchase_orders: sib.purchase_orders || base.purchase_orders || [] } };
+  });
+  return selectVendorProjectPOs(input, cid, clientPids).map((x) => ({
+    id: x.pid,
+    project_name: meta.get(x.pid).project_name,
+    status: meta.get(x.pid).status,
+    party_company_id: '', // the owning client's company id is meaningless here
+    purchase_orders: x.purchase_orders,
+  }));
+}
+
+/**
  * EXTERNAL whitelist projection of `expenses`-collection rows an admin has marked
  * `shared_with_client`. The admin's share decision — not approval status — gates
  * visibility (an approved OR disapproved expense can be shared). NEVER emits the
@@ -281,6 +313,7 @@ module.exports = {
   projectOpeningBalance,
   foldPartyLedgerAdjustments,
   selectVendorProjectPOs,
+  vendorLedgerProjects,
   projectSharedExpenses,
   projectSharedReimbursables,
   groupClientSharedExpenses,

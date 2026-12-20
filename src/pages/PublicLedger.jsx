@@ -4,6 +4,7 @@ import { getFunctions, httpsCallable } from 'firebase/functions';
 import { formatCurrency, formatCurrencyPDF, getProjectGrandTotal, isProjectInvoiced, publicAppId, isActiveTaxInvoice } from '../utils/helpers';
 import { buildClientBillingRows } from '../utils/clientBilling';
 import { getOutsourcingCost } from '../utils/accounting';
+import { vendorAccount, vendorLedgerRows } from '../utils/vendorAccount';
 import { LoadingSpinner } from '../components/Shared';
 import { FileText, X, ChevronDown, ChevronUp, Receipt, ChevronRight, Image as ImageIcon, Eye } from 'lucide-react';
 import jsPDF from 'jspdf';
@@ -92,8 +93,8 @@ const PublicLedger = () => {
     return [primary, ...extras];
   };
 
-  const { allRows, fyList } = useMemo(() => {
-    if (!client) return { allRows: [], fyList: ['ALL'] };
+  const { allRows, fyList, plannedOrders } = useMemo(() => {
+    if (!client) return { allRows: [], fyList: ['ALL'], plannedOrders: [] };
 
     const includeClientLedger = client.type === 'Client' || client.type === 'Both';
     const includeVendorLedger = client.type === 'Vendor' || client.type === 'Both';
@@ -101,6 +102,7 @@ const PublicLedger = () => {
     const defaultCompany = partyCompanies[0] || { id: 'primary', name: client.name || 'Primary Company', gstin: client.gstin || '', address: client.address || '' };
     const resolveCompany = (companyId) => partyCompanies.find(c => c.id === companyId) || defaultCompany;
     const raw = [];
+    let plannedOrders = [];
 
     if (includeClientLedger) {
       // PRECEDENCE now lives in ../utils/clientBilling — the SAME module the client
@@ -148,71 +150,37 @@ const PublicLedger = () => {
 
     if (includeVendorLedger) {
       /*
-       * PRECEDENCE ORDER (highest wins, lower is skipped if higher exists):
-       *  3. Purchase Invoice (include_in_ledger=true) — exact PI amount, most authoritative
-       *  2. Purchase Order   — commitment amount, shown only if no PI supersedes it
-       *  1. Inventory Allocation — not yet surfaced separately (covered by PO)
-       *
-       * A PI with linked_po_id supersedes that specific PO entry.
-       * A PI without linked_po_id appears as a standalone payable row.
+       * What we owe this vendor follows ONE rule, the books' own (see
+       * ../utils/vendorAccount), so this page agrees with the Clients, Outsourcing
+       * and Finance screens, the vendor portal and Accounting > Party Accounts:
+       *   - every vendor invoice in force is a row (the old "Take in Ledger" tick
+       *     no longer decides this), and it takes the place of its purchase order;
+       *   - a purchase order with no vendor invoice is a row once its job is
+       *     running or finished;
+       *   - a purchase order for a job that has not started is NOT owed yet: it is
+       *     listed under the table, outside the balance.
        */
-
-      // Collect vendor PIs flagged for ledger inclusion
-      const vendorPIs = purchaseInvoices.filter(
-        pi => pi.vendor_id === client.id && pi.include_in_ledger && pi.status !== 'Rejected'
-      );
-
-      // Build Set of PO keys (projectId::po_no) superseded by a PI
-      const supersededPOKeys = new Set(
-        vendorPIs.filter(pi => pi.linked_po_id).map(pi => pi.linked_po_id)
-      );
-
-      // 2. POs — show only if not superseded
-      projects.forEach(p => {
-        if (p.purchase_orders) {
-          p.purchase_orders.forEach(po => {
-            if (po.vendor_id === client.id && po.status !== 'Cancelled') {
-              // H-5: match supersession by either stable id or legacy composite key.
-              const stableKey = po.id || '';
-              const poKey = `${p.id}::${po.po_no}`;
-              if (supersededPOKeys.has(stableKey) || supersededPOKeys.has(poKey)) return; // PI supersedes this PO
-              // Same cost fn the in-app derived ledger uses, so the PO figure ties out:
-              // embedded vendor_invoice → package cost (incl. stored GST) → itemised.
-              // linkedPI is null — include_in_ledger PIs already superseded their PO above.
-              const cost = getOutsourcingCost(po, null);
-              if ((cost.total || 0) <= 0) return; // skip zero-cost POs (matches accounting.js)
-              raw.push({
-                date: po.date,
-                desc: `PO: ${po.po_no} — ${p.project_name}`,
-                entry_tag: 'PO',
-                debit: 0, credit: cost.total,
-                invoice_status: null, invoice_no: null, invoice_date: null,
-                company_key: resolveCompany(po.party_company_id || p.party_company_id).id,
-                company_name: resolveCompany(po.party_company_id || p.party_company_id).name,
-                company_gstin: resolveCompany(po.party_company_id || p.party_company_id).gstin,
-              });
-            }
-          });
-        }
-      });
-
-      // 3. Purchase Invoices (supersede linked PO or standalone)
-      vendorPIs.forEach(pi => {
-        const piTotal = (parseFloat(pi.amount) || 0) + (parseFloat(pi.gst_amount) || 0);
-        const linkedLabel = pi.linked_po_no ? ` (replaces PO ${pi.linked_po_no})` : '';
+      // A server that has not been updated yet does not send the job's status.
+      // Count its orders as before rather than show them all as "not started".
+      const vendorProjects = projects.map(p => (p && p.status === undefined ? { ...p, status: 'Ongoing' } : p));
+      const account = vendorAccount({ vendorId: client.id, projects: vendorProjects, purchaseInvoices });
+      const vendorRows = vendorLedgerRows(account.lines);
+      vendorRows.rows.forEach(r => {
+        const company = resolveCompany(r.party_company_id);
         raw.push({
-          date: pi.invoice_date,
-          desc: `PI: ${pi.pi_no}${linkedLabel} — ${pi.description || pi.vendor_name}`,
-          entry_tag: 'PI',
-          debit: 0, credit: piTotal,
-          invoice_status: pi.status || null,
-          invoice_no: pi.invoice_ref || pi.pi_no,
-          invoice_date: pi.invoice_date || null,
-          company_key: resolveCompany(pi.party_company_id).id,
-          company_name: resolveCompany(pi.party_company_id).name,
-          company_gstin: resolveCompany(pi.party_company_id).gstin,
+          date: r.date,
+          desc: r.desc,
+          entry_tag: r.tag,
+          debit: 0, credit: r.amount,
+          invoice_status: r.invoice_status, invoice_no: r.invoice_no, invoice_date: r.invoice_date,
+          company_key: company.id,
+          company_name: company.name,
+          company_gstin: company.gstin,
         });
       });
+      plannedOrders = vendorRows.planned
+        .filter(r => r.origin === 'po')
+        .filter(r => !companyFilterId || resolveCompany(r.party_company_id).id === companyFilterId);
 
       vendorPayments
         .filter(p => p.vendor_id === client.id)
@@ -320,7 +288,7 @@ const PublicLedger = () => {
       });
     });
 
-    return { allRows: result, fyList: ['ALL', ...sortedFYs] };
+    return { allRows: result, fyList: ['ALL', ...sortedFYs], plannedOrders };
   }, [client, projects, payments, vendorPayments, purchaseInvoices, taxInvoices, journalEntries, openingBalance, companyFilterId]);
 
   // Group projects by invoice number for the Invoice View panel, from BOTH
@@ -943,6 +911,23 @@ const PublicLedger = () => {
             )}
           </div>
         </div>
+        {plannedOrders.length > 0 && (
+          <div className="rounded-xl border border-slate-200 bg-white p-4 text-sm text-slate-600">
+            <div className="font-semibold text-slate-700">Orders for jobs that have not started yet</div>
+            <div className="text-xs text-slate-500 mt-0.5">These are not payable yet, so they are not in the balance above. Each one joins the ledger when its job starts.</div>
+            <table className="w-full text-sm mt-2">
+              <tbody className="divide-y divide-slate-100">
+                {plannedOrders.map((o, idx) => (
+                  <tr key={idx}>
+                    <td className="py-1.5 pr-3 whitespace-nowrap text-slate-500">{fmtD(o.date)}</td>
+                    <td className="py-1.5 pr-3">{o.desc}</td>
+                    <td className="py-1.5 text-right font-semibold text-slate-700 whitespace-nowrap">{formatCurrency(o.amount)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
         <div className="text-xs text-slate-400 text-center">Generated by {orgSettings?.name || 'RentalOps'}</div>
       </div>
 

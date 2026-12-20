@@ -77,7 +77,7 @@ const PurchaseInvoices = ({ db, appId, logAction, inventory = [], clients = [], 
     linked_inventory_id: '',
     linked_po_id: '',    // PO id (format: projectId::po_no) that this PI supersedes
     linked_po_no: '',    // human-readable PO number
-    include_in_ledger: false, // show in vendor public ledger
+    include_in_ledger: false, // no longer read: every vendor invoice in force is in the vendor's account
     purchase_mode: 'Credit',
     status: 'Pending',
     images: [],   // [{ url, name, path, uploaded_at }]
@@ -614,9 +614,6 @@ const PurchaseInvoices = ({ db, appId, logAction, inventory = [], clients = [], 
                         {rec.linked_po_no && (
                           <div className="text-[10px] text-purple-500 truncate max-w-[100px]">PO: {rec.linked_po_no}</div>
                         )}
-                        {rec.include_in_ledger && (
-                          <div className="text-[10px] text-green-600 font-semibold">📒 In Ledger</div>
-                        )}
                       </td>
                       <td className="p-3">
                         <span className={`inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded-full border font-medium ${tStyle.bg}`}>
@@ -812,7 +809,7 @@ const PurchaseInvoices = ({ db, appId, logAction, inventory = [], clients = [], 
             if (vendorPOs.length === 0) return null;
             return (
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Link to Purchase Order <span className="text-slate-400">(optional — supersedes PO in ledger)</span></label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Link to Purchase Order <span className="text-slate-400">(optional — takes the place of the PO in the vendor's account)</span></label>
                 <select
                   className="w-full rounded-lg border border-slate-300 p-2 text-sm bg-white text-slate-800"
                   value={form.linked_po_id}
@@ -827,24 +824,20 @@ const PurchaseInvoices = ({ db, appId, logAction, inventory = [], clients = [], 
                   ))}
                 </select>
                 {form.linked_po_id && (
-                  <p className="text-[10px] text-indigo-600 mt-1">This PI will replace the linked PO in the vendor ledger when "Take in Ledger" is on.</p>
+                  <p className="text-[10px] text-indigo-600 mt-1">This invoice takes the place of the linked PO in the vendor's account and ledger.</p>
                 )}
               </div>
             );
           })()}
 
-          {/* Take in Ledger toggle */}
+          {/* Every vendor invoice in force counts in the vendor's account, on every
+              screen, the vendor portal and the public ledger link. The old
+              "Take in Ledger" tick box is gone: it could hide a payable from the
+              vendor's ledger while the books still counted it. */}
           {form.vendor_id && (
-            <label className="flex items-center gap-3 p-3 rounded-lg border cursor-pointer transition-colors select-none"
-              style={{ background: form.include_in_ledger ? '#eef2ff' : '', borderColor: form.include_in_ledger ? '#6366f1' : '#e2e8f0' }}>
-              <input type="checkbox" className="accent-indigo-600 w-4 h-4"
-                checked={form.include_in_ledger}
-                onChange={e => setForm(f => ({ ...f, include_in_ledger: e.target.checked }))} />
-              <div>
-                <div className="text-sm font-bold text-slate-800">Take in Ledger</div>
-                <div className="text-[10px] text-slate-500">Include this purchase invoice in the vendor's public ledger balance. {form.linked_po_id ? 'Will replace the linked PO entry.' : 'Will appear as a standalone payable.'}</div>
-              </div>
-            </label>
+            <div className="p-3 rounded-lg border border-slate-200 bg-slate-50 text-[11px] text-slate-600">
+              This invoice goes into the vendor's account as soon as it is saved, and the vendor sees it on the ledger link and the portal. To take it out, reject or delete it.
+            </div>
           )}
 
           {/* Description */}

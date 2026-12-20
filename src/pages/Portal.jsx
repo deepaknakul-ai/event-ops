@@ -143,7 +143,13 @@ const Portal = () => {
         {isVendor && vendor && (
           <Section icon={<CheckCircle2 size={16} className="text-amber-600" />} title="Vendor Engagement">
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 px-3 py-3 text-sm">
-              <div><div className="text-[11px] text-slate-500">Job Value</div><div className="font-bold text-slate-800">{formatCurrency(vendor.billed)}</div></div>
+              <div>
+                <div className="text-[11px] text-slate-500">Owed for Jobs</div>
+                <div className="font-bold text-slate-800">{formatCurrency(vendor.billed)}</div>
+                {vendor.invoiced != null && (
+                  <div className="text-[11px] text-slate-500">Invoices {formatCurrency(vendor.invoiced)} · Orders not yet invoiced {formatCurrency(vendor.notInvoiced)}</div>
+                )}
+              </div>
               <div><div className="text-[11px] text-slate-500">Paid</div><div className="font-bold text-emerald-700">{formatCurrency(vendor.paid)}</div></div>
               <div><div className="text-[11px] text-slate-500">Balance</div><div className={`font-bold ${vendor.balance > 0.5 ? 'text-amber-700' : 'text-slate-800'}`}>{formatCurrency(vendor.balance)}</div></div>
             </div>
@@ -155,13 +161,18 @@ const Portal = () => {
                 {vendorAdj.debit > 0.005 ? ` ${formatCurrency(vendorAdj.debit)} deducted` : ''}.
               </div>
             )}
+            {vendor.planned > 0.005 && (
+              <div className="px-3 pb-3 text-xs text-slate-500">
+                Planned, not payable yet: {formatCurrency(vendor.planned)}. These are orders for jobs that have not started, or work with no purchase order yet. They are not in the balance.
+              </div>
+            )}
             {vendor.jobs.length > 0 && (
               <Table head={['Project', 'Item', 'Amount']}>
                 {vendor.jobs.map((j, idx) => (
-                  <tr key={idx} className="border-t border-slate-100">
+                  <tr key={idx} className={`border-t border-slate-100 ${j.state === 'planned' ? 'italic' : ''}`}>
                     <td className="px-3 py-2 text-slate-700">{j.project}</td>
                     <td className="px-3 py-2 text-slate-500">{j.item}</td>
-                    <td className="px-3 py-2 text-right font-semibold text-slate-800">{formatCurrency(j.amount)}</td>
+                    <td className={`px-3 py-2 text-right font-semibold ${j.state === 'planned' ? 'text-slate-400' : 'text-slate-800'}`}>{formatCurrency(j.amount)}</td>
                   </tr>
                 ))}
               </Table>

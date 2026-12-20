@@ -15,6 +15,7 @@ import { drawColumn } from '../utils/pdf/layout';
 import { buildMergedSnapshot, findPartyRow } from '../utils/reportSnapshot';
 import { buildGstReturnData, poInvoicesNotice } from '../utils/gstReturnData';
 import { dateRangeFilter, gstMonthlyRows, gstRatewiseRows, itcRegisterRows } from '../utils/gstReportViews';
+import { vendorAccount, vendorLedgerRows } from '../utils/vendorAccount';
 
 const GST_VIEWS = ['gst_report', 'gst_ratewise', 'itc_register'];
 // A column of counts ("Invoices Count") is a whole number, not rupees.
@@ -159,47 +160,20 @@ const Reports = ({
       const vendorPaymentRows = [];
       if (includeVendorLedger) {
         /*
-         * PRECEDENCE: PI (include_in_ledger=true) > PO > Allocation
-         * A PI with linked_po_id supersedes that PO entry in the ledger.
+         * One rule for what a vendor is owed (../utils/vendorAccount), the same
+         * as the Clients, Outsourcing and Finance screens and the public ledger
+         * link: every vendor invoice in force (the "Take in Ledger" tick no longer
+         * decides this), plus purchase orders not yet invoiced on jobs that are
+         * running or finished. Orders for jobs not started are not owed yet.
          */
-        const vendorPIs = purchaseInvoices.filter(
-          pi => pi.vendor_id === filterId && pi.include_in_ledger && pi.status !== 'Rejected'
-        );
-        const supersededPOKeys = new Set(
-          vendorPIs.filter(pi => pi.linked_po_id).map(pi => pi.linked_po_id)
-        );
-
-        // POs — skip superseded ones
-        projects.forEach(p => {
-          if (p.purchase_orders) {
-            p.purchase_orders.forEach(po => {
-              if (po.vendor_id === filterId && po.status !== 'Cancelled') {
-                // H-5: match supersession by stable po.id OR legacy composite key
-                const poKey = `${p.id}::${po.po_no}`;
-                if (supersededPOKeys.has(po.id || '') || supersededPOKeys.has(poKey)) return;
-                const eff = getEffectivePOCost(po);
-                vendorBills.push({
-                  date: po.date,
-                  desc: `PO: ${po.po_no} (${p.project_name})`,
-                  debit: 0, credit: eff.total, type: 'vendor_bill',
-                  invoice_status: '', invoice_no: '', invoice_date: ''
-                });
-              }
-            });
-          }
-        });
-
-        // Purchase Invoices (supersede linked PO or standalone)
-        vendorPIs.forEach(pi => {
-          const piTotal = (parseFloat(pi.amount) || 0) + (parseFloat(pi.gst_amount) || 0);
-          const linkedLabel = pi.linked_po_no ? ` (replaces PO ${pi.linked_po_no})` : '';
+        vendorLedgerRows(vendorAccount({ vendorId: filterId, projects, purchaseInvoices }).lines).rows.forEach(r => {
           vendorBills.push({
-            date: pi.invoice_date,
-            desc: `PI: ${pi.pi_no}${linkedLabel} — ${pi.description || pi.vendor_name}`,
-            debit: 0, credit: piTotal, type: 'purchase_invoice',
-            invoice_status: pi.status || '',
-            invoice_no: pi.invoice_ref || pi.pi_no,
-            invoice_date: pi.invoice_date || ''
+            date: r.date,
+            desc: r.desc,
+            debit: 0, credit: r.amount, type: r.kind === 'invoice' ? 'purchase_invoice' : 'vendor_bill',
+            invoice_status: r.invoice_status || '',
+            invoice_no: r.invoice_no || '',
+            invoice_date: r.invoice_date || ''
           });
         });
 
@@ -461,46 +435,12 @@ const Reports = ({
     if (reportType === 'vendor_ledger') {
       if (!filterId) return [];
 
-      /*
-       * PRECEDENCE: PI (include_in_ledger=true) > PO > Allocation
-       */
-      const vendorPIs = purchaseInvoices.filter(
-        pi => pi.vendor_id === filterId && pi.include_in_ledger && pi.status !== 'Rejected'
-      );
-      const supersededPOKeys = new Set(
-        vendorPIs.filter(pi => pi.linked_po_id).map(pi => pi.linked_po_id)
-      );
-
-      // POs — skip superseded
-      const vendorBills = [];
-      projects.forEach(p => {
-        if (p.purchase_orders) {
-          p.purchase_orders.forEach(po => {
-            if (po.vendor_id === filterId && po.status !== 'Cancelled') {
-              // H-5: match supersession by stable po.id OR legacy composite key
-              const poKey = `${p.id}::${po.po_no}`;
-              if (supersededPOKeys.has(po.id || '') || supersededPOKeys.has(poKey)) return;
-              const eff = getEffectivePOCost(po);
-              vendorBills.push({
-                date: po.date,
-                desc: `PO: ${po.po_no} (${p.project_name})`,
-                credit: eff.total, debit: 0, type: 'bill'
-              });
-            }
-          });
-        }
-      });
-
-      // Purchase Invoices
-      vendorPIs.forEach(pi => {
-        const piTotal = (parseFloat(pi.amount) || 0) + (parseFloat(pi.gst_amount) || 0);
-        const linkedLabel = pi.linked_po_no ? ` (replaces PO ${pi.linked_po_no})` : '';
-        vendorBills.push({
-          date: pi.invoice_date,
-          desc: `PI: ${pi.pi_no}${linkedLabel} — ${pi.description || pi.vendor_name}`,
-          credit: piTotal, debit: 0, type: 'purchase_invoice'
-        });
-      });
+      // Same rule as the party ledger above (../utils/vendorAccount).
+      const vendorBills = vendorLedgerRows(vendorAccount({ vendorId: filterId, projects, purchaseInvoices }).lines).rows.map(r => ({
+        date: r.date,
+        desc: r.desc,
+        credit: r.amount, debit: 0, type: r.kind === 'invoice' ? 'purchase_invoice' : 'bill'
+      }));
 
       // Payments
       const vPayments = vendorPayments.filter(p => p.vendor_id === filterId).map(p => ({

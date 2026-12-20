@@ -43,7 +43,7 @@ const {
   projectPartyJournalRows,
   projectOpeningBalance,
   foldPartyLedgerAdjustments,
-  selectVendorProjectPOs,
+  vendorLedgerProjects,
   projectSharedReimbursables,
   groupClientSharedExpenses,
   pickLedgerFields,
@@ -1620,16 +1620,22 @@ exports.getPortalData = onCall(
       // project has to be read - exactly as the public ledger (getLedgerData)
       // does. Looking only at projects where this party is the CLIENT found no
       // orders at all: Job Value 0 and a negative balance.
-      // Same basis the staff dashboard uses (helpers.getVendorBilled): active POs
-      // at their effective cost, plus allocations not yet linked to a PO.
-      const [allProjSnap, finSnap] = await Promise.all([
+      // What the vendor is owed follows the books' rule (vendor-account.cjs, the
+      // same one the Clients, Outsourcing and Finance screens use): every vendor
+      // invoice in force, plus purchase orders not yet invoiced on jobs that are
+      // running or finished. So the vendor's invoices are read too. That read is
+      // NOT allowed to fail quietly: without it the orders would be priced as if
+      // no invoice had come in.
+      const [allProjSnap, finSnap, vpiSnap] = await Promise.all([
         db.collection(`artifacts/${appId}/public/data/projects`).get(),
         db.collection(`artifacts/${appId}/public/data/project_financials`).get().catch(() => ({ docs: [] })),
+        db.collection(`artifacts/${appId}/public/data/purchase_invoices`).where('vendor_id', '==', cid).get(),
       ]);
       const toDocs = (s) => (s.docs || []).map((d) => ({ id: d.id, data: d.data() }));
       const vPaid = (vpaySnap.docs || []).reduce((s, d) => s + Number(d.data().amount || 0), 0);
       vendor = buildVendorPortal({
         projects: vendorProjectsFrom(toDocs(allProjSnap), toDocs(finSnap)),
+        purchaseInvoices: (vpiSnap.docs || []).map((d) => ({ id: d.id, ...d.data() })),
         vendorId: cid,
         paid: vPaid,
         journalRows,
@@ -1821,29 +1827,12 @@ exports.getLedgerData = onCall(
 
     // Vendor POs are embedded in OTHER parties' projects. Post field-split they sit
     // in the gated project_financials sibling, but a not-yet-scrubbed project may
-    // still carry them on the base doc — so merge both (sibling wins, base fallback)
-    // to be migration-proof. selectVendorProjectPOs returns ONLY this vendor's POs;
+    // still carry them on the base doc, so both are read (sibling wins, base
+    // fallback). vendorLedgerProjects returns ONLY this vendor's POs with the job's
+    // name and status (an order is owed only once its job is running or finished);
     // the owning client's package_cost / items / logistics / margin never come with.
-    const finById = new Map(finSnap.docs.map((d) => [d.id, d.data()]));
-    const vendorFinInput = allProjSnap.docs
-      .filter((d) => !clientPids.has(d.id))
-      .map((d) => {
-        const base = d.data() || {};
-        const sib = finById.get(d.id) || {};
-        return {
-          id: d.id,
-          project_name: base.project_name || '',
-          data: { purchase_orders: sib.purchase_orders || base.purchase_orders || [] },
-        };
-      });
-    const nameByPid = new Map(vendorFinInput.map((v) => [v.id, v.project_name]));
-    const vendorProjectsOut = selectVendorProjectPOs(vendorFinInput, cid, clientPids)
-      .map((x) => ({
-        id: x.pid,
-        project_name: nameByPid.get(x.pid) || '',
-        party_company_id: '', // the owning client's company id is meaningless here
-        purchase_orders: x.purchase_orders,
-      }));
+    const toDocs = (s) => s.docs.map((d) => ({ id: d.id, data: d.data() }));
+    const vendorProjectsOut = vendorLedgerProjects(toDocs(allProjSnap), toDocs(finSnap), cid, clientPids);
     const projectsOut = [...clientProjectsOut, ...vendorProjectsOut];
 
     // Party-leg projections of journal_entries + the opening-balance mirror, so

@@ -72,11 +72,17 @@ export const vendorAccount = ({ vendorId, projects = [], purchaseInvoices = null
   const invoicedKeys = new Set(activeInvoices.filter((x) => x.linked_po_id).map((x) => x.linked_po_id));
 
   const lines = [];
-  const add = (kind, project, label, total, base, row, date) => {
+  // `ref` says where the line came from and how a ledger should name it:
+  // origin 'invoice' (a vendor invoice record), 'stamp' (the mark an invoice left
+  // on its order), 'embedded' (an invoice kept on the order the old way), 'po' or
+  // 'allocation'.
+  const add = (kind, project, label, total, base, row, date, ref = {}) => {
     lines.push({
       kind, label, total: round2(total), base: round2(base), date: date || '',
       projectId: project ? project.id : '', projectName: project ? (project.project_name || '') : '',
       projectStatus: project ? (project.status || '') : '', projectStart: project ? (project.start_date || '') : '',
+      origin: ref.origin || '', poNo: ref.poNo || '', invoiceNo: ref.invoiceNo || '', invoiceRef: ref.invoiceRef || '',
+      invoiceStatus: ref.invoiceStatus || '', companyId: ref.companyId || '', about: ref.about || '',
       row,
     });
   };
@@ -90,7 +96,10 @@ export const vendorAccount = ({ vendorId, projects = [], purchaseInvoices = null
     if (matches && !matches(inv, project || {})) return;
     const base = round2(num(inv.amount));
     const total = round2(base + num(inv.gst_amount));
-    add('invoice', project, `Vendor invoice ${inv.pi_no || inv.invoice_ref || ''}${link && link.po.po_no ? ` (PO ${link.po.po_no})` : ''}`.trim(), total, base, inv, inv.invoice_date);
+    add('invoice', project, `Vendor invoice ${inv.pi_no || inv.invoice_ref || ''}${link && link.po.po_no ? ` (PO ${link.po.po_no})` : ''}`.trim(), total, base, inv, inv.invoice_date, {
+      origin: 'invoice', poNo: link ? link.po.po_no : '', invoiceNo: inv.pi_no || inv.invoice_ref, invoiceRef: inv.invoice_ref,
+      invoiceStatus: inv.status, companyId: inv.party_company_id, about: inv.description,
+    });
   });
 
   // 2. Purchase orders, and 3. allocations with no purchase order.
@@ -101,6 +110,7 @@ export const vendorAccount = ({ vendorId, projects = [], purchaseInvoices = null
       if (!po || po.vendor_id !== vendorId || po.status === 'Cancelled') return;
       if (matches && !matches(po, p)) return;
       const name = po.po_no ? `PO ${po.po_no}` : 'Purchase order';
+      const ref = { poNo: po.po_no, companyId: po.party_company_id || p.party_company_id };
       // A vendor invoice linked to this order is already counted above.
       if ((po.id && invoicedKeys.has(po.id)) || invoicedKeys.has(`${p.id}::${po.po_no}`)) return;
       // The order's invoice is not in the list we were given: use the stamp the
@@ -110,14 +120,18 @@ export const vendorAccount = ({ vendorId, projects = [], purchaseInvoices = null
       if (!seen && (po.purchase_invoice_id || po.purchase_invoice_no) && stamp && isActivePurchaseInvoice(stamp.status) && num(stamp.total) > 0) {
         const total = round2(num(stamp.total));
         const base = stamp.amount != null ? round2(num(stamp.amount)) : round2(total - num(stamp.gst_amount));
-        add('invoice', p, `Vendor invoice ${po.purchase_invoice_no || ''} (${name})`.replace('  ', ' '), total, base, po, po.date);
+        add('invoice', p, `Vendor invoice ${po.purchase_invoice_no || ''} (${name})`.replace('  ', ' '), total, base, po, po.date, { ...ref, origin: 'stamp', invoiceNo: po.purchase_invoice_no, invoiceStatus: stamp.status });
         return;
       }
       const cost = getOutsourcingCost(po, null);
       if (!(cost.total > 0)) return;
-      if (!running) return add('planned', p, `${name} (job not started)`, cost.total, cost.taxable, po, po.date);
-      if (cost.source === 'vendor_invoice') return add('invoice', p, `Vendor invoice ${po.vendor_invoice.invoice_no} (${name})`, cost.total, cost.taxable, po, po.vendor_invoice.invoice_date || po.date);
-      return add('po', p, `${name} (not yet invoiced)`, cost.total, cost.taxable, po, po.date);
+      if (!running) return add('planned', p, `${name} (job not started)`, cost.total, cost.taxable, po, po.date, { ...ref, origin: 'po' });
+      if (cost.source === 'vendor_invoice') {
+        return add('invoice', p, `Vendor invoice ${po.vendor_invoice.invoice_no} (${name})`, cost.total, cost.taxable, po, po.vendor_invoice.invoice_date || po.date, {
+          ...ref, origin: 'embedded', invoiceNo: po.vendor_invoice.invoice_no, invoiceRef: po.vendor_invoice.invoice_no, invoiceStatus: po.vendor_invoice.status,
+        });
+      }
+      return add('po', p, `${name} (not yet invoiced)`, cost.total, cost.taxable, po, po.date, { ...ref, origin: 'po' });
     });
     (p.vendor_allocations || []).forEach((a) => {
       if (!a || a.vendor_id !== vendorId || a.po_id) return; // covered by its purchase order
@@ -125,7 +139,7 @@ export const vendorAccount = ({ vendorId, projects = [], purchaseInvoices = null
       const base = num(a.amount);
       const total = a.tax_amount != null ? num(a.tax_amount) : base;
       if (!(total > 0)) return;
-      add('planned', p, `${a.description || a.item_name || 'Service'} (no purchase order yet)`, total, base, a, '');
+      add('planned', p, `${a.description || a.item_name || 'Service'} (no purchase order yet)`, total, base, a, '', { origin: 'allocation', about: a.description || a.item_name || 'Service', companyId: p.party_company_id });
     });
   });
 
@@ -163,4 +177,36 @@ export const vendorLinesByJob = (lines = []) => {
     if (!a.projectId !== !b.projectId) return a.projectId ? -1 : 1;
     return new Date(b.project_start || 0) - new Date(a.project_start || 0);
   });
+};
+
+/**
+ * The same lines as dated ledger rows, for a statement of the vendor's account
+ * (public ledger link, Reports ledgers). `rows` are owed and go in the balance;
+ * `planned` are shown apart and are not owed.
+ */
+export const vendorLedgerRows = (lines = []) => {
+  const rows = [];
+  const planned = [];
+  const join = (head, tail) => (tail ? `${head} — ${tail}` : head);
+  lines.forEach((l) => {
+    if (l.kind === 'planned') {
+      const head = l.origin === 'allocation' ? l.about : `PO: ${l.poNo || ''}`.trim();
+      planned.push({ origin: l.origin, date: l.date, desc: join(head, l.projectName), amount: l.total, party_company_id: l.companyId });
+      return;
+    }
+    if (l.kind === 'invoice') {
+      const head = `PI: ${l.invoiceNo}${l.poNo ? ` (PO ${l.poNo})` : ''}`;
+      rows.push({
+        kind: 'invoice', tag: 'PI', date: l.date, desc: join(head, l.about || l.projectName), amount: l.total,
+        invoice_status: l.invoiceStatus || null, invoice_no: l.invoiceRef || l.invoiceNo || null, invoice_date: l.date || null,
+        party_company_id: l.companyId,
+      });
+      return;
+    }
+    rows.push({
+      kind: 'po', tag: 'PO', date: l.date, desc: `${join(`PO: ${l.poNo || ''}`.trim(), l.projectName)} (not yet invoiced)`, amount: l.total,
+      invoice_status: null, invoice_no: null, invoice_date: null, party_company_id: l.companyId,
+    });
+  });
+  return { rows, planned };
 };
