@@ -39,6 +39,7 @@ import LocationPicker from '../components/LocationPicker';
 import ChallanValuePanel from '../components/ChallanValuePanel';
 import { buildProjectEditPayload, buildItemEdit } from '../utils/projectEdit';
 import { can } from '../utils/permissions';
+import { canSeeProjectMoney } from '../utils/projectAccess';
 import { useEmployeeLocations, isLocationLive } from '../utils/useEmployeeLocations';
 import { drawColumn } from '../utils/pdf/layout';
 import { localDateKey } from '../utils/expenseReview/attendance';
@@ -282,12 +283,8 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
   // money; a manager sees rates/margins ONLY on projects they own (their client)
   // or created; tech/user never see project money. Enforces the spec's
   // "assigned-but-not-owner manager → operational access only" (Rule 3).
-  const seesAllProjectFinance = role === 'admin' || role === 'accountant';
   const canViewRatesRole = can(role, 'projects', 'view_rates'); // admin/accountant/manager (role capability)
-  const projectFinanceVisible = (proj) => seesAllProjectFinance
-    || (canViewRatesRole && !!currentEmpId
-        && (((proj?.client_owner_id || '') === currentEmpId)
-            || ((proj?.created_by || '') === currentEmpId)));
+  const projectFinanceVisible = (proj) => canSeeProjectMoney(proj, { role, currentEmpId });
   const canManageProjectInvoices = can(role, 'projects', 'invoice');
   const canEditProjects = can(role, 'projects', 'edit');
 
