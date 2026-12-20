@@ -32,6 +32,8 @@ Still open among the serious findings:
 - Left for the owner: a vendor invoice saved on a purchase order the old way (before purchase invoices existed) is in the books but not in the GST return. The GST tab and the Reports views now name each one and say to press "Convert to PI" on the Outsourcing page. The filed figures were not changed for these.
 - **10** is closed: cancelling an invoice of a closed year is refused, and the message says to raise a credit note in the current year.
 
+Medium finding **75** (what a vendor is owed, worked out four ways) is fixed for the three in-app screens (not yet committed when this line was written): the Clients vendor dashboard, the Outsourcing "Vendor overall" line and the Finance "Outstanding Balance" now use one rule (`src/utils/vendorAccount.js`) that follows the books: every vendor invoice in force, plus purchase orders not yet invoiced on jobs that are running or finished, plus the opening balance, less payments. Purchase orders for jobs not started and allocations with no purchase order are shown as plans and are not in the balance. Still on the old basis: the vendor portal and the public ledger link.
+
 The fixes stop these problems from happening again. They do not repair records already saved wrongly (for example prices already wiped, payments already saved twice, or an invoice already edited to the wrong amount). The medium and minor findings have not been worked through.
 
 ## How this was done

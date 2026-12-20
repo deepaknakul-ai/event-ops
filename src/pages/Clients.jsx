@@ -10,7 +10,8 @@ import {
   doc, updateDoc, deleteDoc, addDoc, collection, serverTimestamp, getDoc, setDoc
 } from 'firebase/firestore';
 import { Modal, ConfirmDeleteModal, GSTINField } from '../components/Shared';
-import { formatCurrency, validateGSTIN, getProjectGrandTotal, getProjectGST, getEffectivePOCost, getVendorBilled, toNum, getFYFromDate, generateSecureToken, isProjectInvoiced, publicLink } from '../utils/helpers';
+import { formatCurrency, validateGSTIN, getProjectGrandTotal, getProjectGST, getEffectivePOCost, toNum, getFYFromDate, generateSecureToken, isProjectInvoiced, publicLink } from '../utils/helpers';
+import { vendorAccount, vendorOpening, vendorLinesByJob } from '../utils/vendorAccount';
 import { GST_STATE_CODES, CATEGORIES } from '../utils/constants';
 import { can } from '../utils/permissions';
 import { upsertPartyAccount } from '../utils/partyAccounts';
@@ -43,7 +44,7 @@ const CreditChip = ({ band }) => {
   );
 };
 
-const Clients = ({ clients, inventory, projects = [], payments = [], vendorPayments = [], expenses = [], timeLogs = [], employees = [], role, currentEmpId, db, appId, logAction, creditLabels = {} }) => {
+const Clients = ({ clients, inventory, projects = [], payments = [], vendorPayments = [], purchaseInvoices = [], expenses = [], timeLogs = [], employees = [], role, currentEmpId, db, appId, logAction, creditLabels = {} }) => {
   const canSeeAllClients = role !== 'manager'; // only managers are owner-scoped
   const empNameById = (id) => employees.find((e) => e.id === id)?.name || '';
   const [isAddOpen, setIsAddOpen] = useState(false);
@@ -171,49 +172,29 @@ const Clients = ({ clients, inventory, projects = [], payments = [], vendorPayme
       }))
     ) : [];
 
-    // Total job value — ONE canonical basis, shared with the project P&L and the
-    // books: active POs at their effective cost (vendor invoice when Accepted/
-    // Verified, else the committed PO cost) PLUS only those allocations not yet
-    // linked to a PO. Summing raw allocations (the old behaviour) showed a zero
-    // balance for a vendor who had a PO but no allocation, and kept showing the
-    // stale allocation price after a PO renegotiated it.
     const vendorBranchMatch = isBranchView
       ? ((row, p) => (row.party_company_id || p.party_company_id || 'primary') === branchId)
       : null;
-    const vendorBilled = isVendor ? getVendorBilled(projects, cid, vendorBranchMatch) : { total: 0, base: 0 };
-    const totalJobValue = vendorBilled.total;
-    const totalJobBase = vendorBilled.base;
 
     // Payments made to this vendor
     const vendorPmts = isVendor ? vendorPayments.filter(vp => vp.vendor_id === cid && (!isBranchView || ((vp.party_company_id || projects.find(pr => pr.id === vp.project_id)?.party_company_id || 'primary') === branchId))) : [];
     const vendorPaid = vendorPmts.reduce((s, vp) => s + toNum(vp.amount), 0);
-    const vendorBalance = totalJobValue - vendorPaid;
 
-    // Per-project breakdown — built on the SAME basis as totalJobValue above, so the
-    // sub-rows always sum to the headline. (Summing allocations here while the KPI
-    // counted POs would have left the two silently disagreeing on one screen.)
-    const vendorProjectMap = {};
-    if (isVendor) {
-      (projects || []).forEach((p) => {
-        if (!p) return;
-        const add = (row, total, label) => {
-          if (!vendorProjectMap[p.id]) vendorProjectMap[p.id] = { project_name: p.project_name, project_status: p.status, project_start: p.start_date, jobValue: 0, items: [] };
-          vendorProjectMap[p.id].jobValue += total;
-          vendorProjectMap[p.id].items.push({ ...row, total, label });
-        };
-        (p.purchase_orders || []).forEach((po) => {
-          if (!po || po.vendor_id !== cid || po.status === 'Cancelled') return;
-          if (vendorBranchMatch && !vendorBranchMatch(po, p)) return;
-          add(po, toNum(getEffectivePOCost(po).total), po.po_no ? `PO ${po.po_no}` : 'Purchase Order');
-        });
-        (p.vendor_allocations || []).forEach((a) => {
-          if (!a || a.vendor_id !== cid || a.po_id) return; // PO-linked → counted above
-          if (vendorBranchMatch && !vendorBranchMatch(a, p)) return;
-          add(a, toNum(a.tax_amount != null ? a.tax_amount : a.amount), a.description || a.item_name || 'Service');
-        });
-      });
-    }
-    const vendorByProject = Object.values(vendorProjectMap).sort((a, b) => new Date(b.project_start || 0) - new Date(a.project_start || 0));
+    // What we owe this vendor — ONE rule (src/utils/vendorAccount.js), shared with
+    // Outsourcing and Finance, that follows the books: every vendor invoice in
+    // force, plus purchase orders not yet invoiced on jobs that are running or
+    // finished. Purchase orders for jobs not started, and allocations with no
+    // purchase order, are plans: listed, but not owed. The opening balance belongs
+    // to the whole party, so a single-branch view leaves it out.
+    const vendorAcc = vendorAccount({
+      vendorId: isVendor ? cid : null, projects, purchaseInvoices, paid: vendorPaid,
+      opening: isVendor && !isBranchView ? vendorOpening(rootClient) : 0, matches: vendorBranchMatch,
+    });
+    const totalJobValue = vendorAcc.owed;
+    const totalJobBase = vendorAcc.owedBase;
+    const vendorBalance = vendorAcc.balance;
+    // Job-by-job lines from the SAME figures, so the rows add up to the headline.
+    const vendorByProject = vendorLinesByJob(vendorAcc.lines);
 
     const branchSummaries = companyOptions.map(company => {
       const branchProjects = projects.filter(p => p.client_id === cid && getProjectCompanyId(p) === company.id);
@@ -243,10 +224,10 @@ const Clients = ({ clients, inventory, projects = [], payments = [], vendorPayme
       active, completed, notInvoiced, totalGST,
       lifetimeRevenue, pipelineRevenue, deliveredProjects, clientSince, topCategories,
       isVendor, vendorAllocations, vendorPOs, vendorPaid, vendorBalance,
-      totalJobValue, totalJobBase, vendorPmts, vendorByProject,
+      totalJobValue, totalJobBase, vendorPmts, vendorByProject, vendorAcc,
       branchSummaries,
     };
-  }, [dashboardClient, projects, payments, vendorPayments]);
+  }, [dashboardClient, projects, payments, vendorPayments, purchaseInvoices]);
 
   // Org settings fetch (for report header), mirrors Projects/Final Report.
   const getOrgSettings = async () => {
@@ -1766,9 +1747,9 @@ const Clients = ({ clients, inventory, projects = [], payments = [], vendorPayme
                 {/* KPI row */}
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
                   <div className="rounded-xl bg-purple-50 border border-purple-100 p-4 shadow-sm">
-                    <div className="text-xs text-purple-700 font-semibold mb-1">Total Jobs Value</div>
+                    <div className="text-xs text-purple-700 font-semibold mb-1">Owed for Jobs</div>
                     <div className="text-2xl font-bold text-purple-800">{formatCurrency(dashData.totalJobValue)}</div>
-                    <div className="text-xs text-slate-400">{dashData.vendorAllocations.length} allocation{dashData.vendorAllocations.length !== 1 ? 's' : ''} across {dashData.vendorByProject.length} project{dashData.vendorByProject.length !== 1 ? 's' : ''}</div>
+                    <div className="text-xs text-slate-400">Vendor invoices {formatCurrency(dashData.vendorAcc.invoiced)} · POs not yet invoiced {formatCurrency(dashData.vendorAcc.notInvoiced)}</div>
                   </div>
                   <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 shadow-sm">
                     <div className="text-xs text-slate-500 font-semibold mb-1">Base (ex-GST)</div>
@@ -1783,10 +1764,18 @@ const Clients = ({ clients, inventory, projects = [], payments = [], vendorPayme
                   <div className={`rounded-xl border p-4 shadow-sm ${dashData.vendorBalance > 0 ? 'bg-amber-50 border-amber-100' : 'bg-slate-50 border-slate-200'}`}>
                     <div className={`text-xs font-semibold mb-1 ${dashData.vendorBalance > 0 ? 'text-amber-700' : 'text-slate-500'}`}>Balance Payable</div>
                     <div className={`text-2xl font-bold ${dashData.vendorBalance > 0 ? 'text-amber-800' : 'text-slate-600'}`}>{formatCurrency(Math.max(0, dashData.vendorBalance))}</div>
-                    {dashData.vendorBalance <= 0 && <div className="text-xs text-green-600">Fully settled</div>}
-                    {dashData.vendorBalance > 0 && <div className="text-xs text-amber-600">Pending payment</div>}
+                    {Math.abs(dashData.vendorBalance) < 0.5 && <div className="text-xs text-green-600">Fully settled</div>}
+                    {dashData.vendorBalance <= -0.5 && <div className="text-xs text-green-600">Paid in advance: {formatCurrency(-dashData.vendorBalance)}</div>}
+                    {dashData.vendorBalance >= 0.5 && <div className="text-xs text-amber-600">Pending payment</div>}
+                    {Math.abs(dashData.vendorAcc.opening) >= 0.5 && <div className="text-xs text-slate-400">Includes opening balance {formatCurrency(Math.abs(dashData.vendorAcc.opening))} {dashData.vendorAcc.opening > 0 ? '(we owed)' : '(they owed)'}</div>}
                   </div>
                 </div>
+
+                {dashData.vendorAcc.planned >= 0.5 && (
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                    Planned, not owed yet: <span className="font-semibold">{formatCurrency(dashData.vendorAcc.planned)}</span>. These are purchase orders for jobs that have not started, and allocations with no purchase order. They are not in the balance.
+                  </div>
+                )}
 
                 {/* Jobs by project */}
                 <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
@@ -1808,16 +1797,17 @@ const Clients = ({ clients, inventory, projects = [], payments = [], vendorPayme
                               </div>
                               <div className="flex items-center gap-2">
                                 <span className={`text-xs px-1.5 py-0.5 rounded font-medium ${statusColor[proj.project_status] || 'bg-slate-100 text-slate-600'}`}>{proj.project_status}</span>
-                                <span className="font-bold text-slate-700 text-sm">{formatCurrency(proj.jobValue)}</span>
+                                <span className="font-bold text-slate-700 text-sm">{formatCurrency(proj.owed)}</span>
+                                {proj.planned >= 0.5 && <span className="text-xs text-slate-400">+ {formatCurrency(proj.planned)} planned</span>}
                               </div>
                             </div>
                             <div className="space-y-1">
                               {proj.items.map((item, ii) => (
-                                <div key={ii} className="flex items-center justify-between text-xs text-slate-500 pl-2 border-l-2 border-purple-100">
-                                  <span>{item.label || item.description || item.item_name || 'Service'}
-                                    {item.qty && item.rate ? <span className="text-slate-400 ml-1">({item.qty} × {formatCurrency(item.rate)}{item.days > 1 ? ` × ${item.days}d` : ''})</span> : ''}
+                                <div key={ii} className={`flex items-center justify-between text-xs pl-2 border-l-2 ${item.kind === 'planned' ? 'text-slate-400 italic border-slate-100' : 'text-slate-500 border-purple-100'}`}>
+                                  <span>{item.label}
+                                    {item.row?.qty && item.row?.rate ? <span className="text-slate-400 ml-1">({item.row.qty} × {formatCurrency(item.row.rate)}{item.row.days > 1 ? ` × ${item.row.days}d` : ''})</span> : ''}
                                   </span>
-                                  <span className="font-medium text-slate-600">{formatCurrency(item.total != null ? item.total : (item.tax_amount || item.amount))}</span>
+                                  <span className={`font-medium ${item.kind === 'planned' ? 'text-slate-400' : 'text-slate-600'}`}>{formatCurrency(item.total)}</span>
                                 </div>
                               ))}
                             </div>

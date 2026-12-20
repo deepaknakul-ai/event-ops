@@ -6,7 +6,8 @@ import { TrendingUp, TrendingDown, Edit, Trash2, Download, Lock, Filter } from '
 import { addDoc, updateDoc, deleteDoc, doc, collection } from 'firebase/firestore';
 import * as XLSX from '@e965/xlsx';
 import { ConfirmDeleteModal } from '../components/Shared';
-import { formatCurrency, getEffectivePOCost, getFYFromDate, fmtDate } from '../utils/helpers';
+import { formatCurrency, getFYFromDate, fmtDate } from '../utils/helpers';
+import { vendorAccount, vendorOpening } from '../utils/vendorAccount';
 import { can } from '../utils/permissions';
 import { needsPartnerApproval } from '../utils/partnership';
 import { confirmDialog } from '../utils/dialog';
@@ -15,7 +16,7 @@ import { projectsForParty, withParty, projectIdForSave, findSameEntry } from '..
 
 const isExpenseExcludedStatus = (status) => status === 'Rejected' || status === 'Disapproved';
 
-const Finance = ({ clients, employees, projects, payments, payouts, vendorPayments = [], expenses, advances, role, db, appId, user, logAction, lockedFYs = [], orgSettings = null, partnership = null, currentEmpId = null }) => {
+const Finance = ({ clients, employees, projects, payments, payouts, vendorPayments = [], purchaseInvoices = [], expenses, advances, role, db, appId, user, logAction, lockedFYs = [], orgSettings = null, partnership = null, currentEmpId = null }) => {
   const [activeTab, setActiveTab] = useState('client_in'); // 'client_in' or 'emp_out'
   const [editingId, setEditingId] = useState(null);
   // The party and project of the record being edited, as saved (see projectIdForSave).
@@ -298,20 +299,13 @@ const Finance = ({ clients, employees, projects, payments, payouts, vendorPaymen
   };
 
   // --- Calc Vendor Balance ---
+  // ONE rule, shared with the Clients and Outsourcing pages (src/utils/vendorAccount.js),
+  // that follows the books: vendor invoices in force + POs not yet invoiced on jobs
+  // that are running or finished, plus the opening balance, less payments.
   const getVendorBalance = (vendorId) => {
-    let totalPOs = 0;
-    projects.forEach(p => {
-        if(p.purchase_orders) {
-            p.purchase_orders.forEach(po => {
-                if(po.vendor_id === vendorId && po.status !== 'Cancelled') {
-                    // Cost waterfall: invoice (Accepted/Verified) → PO cost → allocation estimate
-                    totalPOs += getEffectivePOCost(po).total;
-                }
-            });
-        }
-    });
     const totalPaid = vendorPayments.filter(p => p.vendor_id === vendorId).reduce((s, p) => s + parseFloat(p.amount || 0), 0);
-    return totalPOs - totalPaid; // Positive = We owe Vendor
+    const party = (clients || []).find(c => c && c.id === vendorId);
+    return vendorAccount({ vendorId, projects, purchaseInvoices, paid: totalPaid, opening: vendorOpening(party) }).balance; // Positive = We owe Vendor
   };
 
   const currentList = useMemo(() => {

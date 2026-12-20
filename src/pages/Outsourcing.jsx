@@ -6,7 +6,8 @@ import {
 } from 'lucide-react';
 import { updateDoc, doc, runTransaction, getDoc, addDoc, collection } from 'firebase/firestore';
 import { Modal } from '../components/Shared';
-import { formatCurrency, getDaysDifference, getEffectivePOCost, getVendorBilled, getProjectGrandTotal, toNum } from '../utils/helpers';
+import { formatCurrency, getDaysDifference, getEffectivePOCost, getProjectGrandTotal, toNum } from '../utils/helpers';
+import { vendorAccount, vendorOpening } from '../utils/vendorAccount';
 import { generateBookInvoiceNumber } from '../utils/accounting';
 import { assertFYNotLocked } from '../utils/fyLock';
 import { can } from '../utils/permissions';
@@ -1080,19 +1081,21 @@ const Outsourcing = ({ projects, clients, inventory, role, currentEmpId = null, 
                         </div>
                         )}
                     </div>
-                    {/* Vendor across ALL projects, on the SAME basis Clients.jsx and
-                        the vendor portal use (getVendorBilled + vendor payments) —
-                        so this line always agrees with the vendor's own dashboard. */}
+                    {/* Vendor across ALL projects, by the ONE rule the Clients and
+                        Finance pages also use (src/utils/vendorAccount.js), which
+                        follows the books: vendor invoices + POs not yet invoiced. */}
                     {role !== 'tech' && (() => {
-                      const vBilled = getVendorBilled(scopedProjects, group.id, null, purchaseInvoices).total;
                       const vPaid = (vendorPayments || []).filter(vp => vp && vp.vendor_id === group.id).reduce((s, vp) => s + toNum(vp.amount), 0);
-                      const vBal = vBilled - vPaid;
+                      const acc = vendorAccount({ vendorId: group.id, projects: scopedProjects, purchaseInvoices, paid: vPaid, opening: vendorOpening((clients || []).find(c => c && c.id === group.id)) });
                       return (
                         <div className="px-3 py-1.5 text-[11px] text-slate-500 bg-white border-b border-slate-100 flex flex-wrap gap-x-3 gap-y-0.5">
                           <span className="font-semibold text-slate-600">Vendor overall:</span>
-                          <span>Billed {formatCurrency(vBilled)}</span>
-                          <span className="text-emerald-600">Paid {formatCurrency(vPaid)}</span>
-                          <span className={vBal > 0.5 ? 'text-amber-600 font-semibold' : 'text-slate-500'}>Balance {formatCurrency(vBal)}</span>
+                          <span>Vendor invoices {formatCurrency(acc.invoiced)}</span>
+                          <span>POs not yet invoiced {formatCurrency(acc.notInvoiced)}</span>
+                          {Math.abs(acc.opening) >= 0.5 && <span>Opening {formatCurrency(acc.opening)}</span>}
+                          <span className="text-emerald-600">Paid {formatCurrency(acc.paid)}</span>
+                          <span className={acc.balance > 0.5 ? 'text-amber-600 font-semibold' : 'text-slate-500'}>Balance {formatCurrency(acc.balance)}</span>
+                          {acc.planned >= 0.5 && <span className="italic text-slate-400">Planned, not owed yet {formatCurrency(acc.planned)}</span>}
                         </div>
                       );
                     })()}
