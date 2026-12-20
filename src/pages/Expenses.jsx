@@ -17,6 +17,7 @@ import { STATUS_COLORS, EXPENSE_CATS } from '../utils/constants';
 import { can } from '../utils/permissions';
 import { needsPartnerApproval } from '../utils/partnership';
 import { buildExpenseMaster } from '../utils/expenseMaster';
+import { localDateKey } from '../utils/expenseReview/attendance';
 
 // Small reusable component to show proof badge/link
 const ProofBadge = ({ proof_url }) => {
@@ -35,7 +36,7 @@ const Expenses = ({ expenses, projects, user, role, db, appId, advances = [], pa
   const expenseCats = expenseCatsProp || EXPENSE_CATS;
   const [viewMode, setViewMode] = useState('submit');
   const [batchList, setBatchList] = useState([]);
-  const [expenseForm, setExpenseForm] = useState({ date: new Date().toISOString().split('T')[0], category: 'Travel', amount: '', remarks: '', is_general: false, project_id: '' });
+  const [expenseForm, setExpenseForm] = useState({ date: localDateKey(new Date()), category: 'Travel', amount: '', remarks: '', is_general: false, project_id: '' });
 
   // Expense proof policy settings
   const [expenseProofSettings, setExpenseProofSettings] = useState({ threshold: 0, maxSizeMb: 2 });
@@ -350,7 +351,7 @@ const Expenses = ({ expenses, projects, user, role, db, appId, advances = [], pa
     if (!isEditableExpense(exp)) return;
     setEditingExpenseId(exp.id);
     setEditForm({
-      date: exp.date || new Date().toISOString().split('T')[0],
+      date: exp.date || localDateKey(new Date()),
       category: exp.category || 'Travel',
       amount: exp.amount || '',
       remarks: exp.remarks || '',

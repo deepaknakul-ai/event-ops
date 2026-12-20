@@ -41,6 +41,7 @@ import { buildProjectEditPayload, buildItemEdit } from '../utils/projectEdit';
 import { can } from '../utils/permissions';
 import { useEmployeeLocations, isLocationLive } from '../utils/useEmployeeLocations';
 import { drawColumn } from '../utils/pdf/layout';
+import { localDateKey } from '../utils/expenseReview/attendance';
 
 // Commit-on-blur input. Types into LOCAL state (instant — no lag) and only calls
 // onCommit on blur / Enter, so a field wired to a Firestore write PER KEYSTROKE
@@ -2321,7 +2322,7 @@ const Projects = ({ projects, clients, inventory, expenses, employees, role, use
               </button>
             )}
 
-            <button onClick={() => { setQuickExpenseForm({ category: 'Travel', amount: '', notes: '', date: new Date().toISOString().split('T')[0] }); setIsQuickExpenseOpen(true); }} className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-sm hover:bg-amber-50 hover:border-amber-200 text-slate-700 transition-all">
+            <button onClick={() => { setQuickExpenseForm({ category: 'Travel', amount: '', notes: '', date: localDateKey(new Date()) }); setIsQuickExpenseOpen(true); }} className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-sm hover:bg-amber-50 hover:border-amber-200 text-slate-700 transition-all">
               <Zap size={16} className="text-amber-500" /> Log Expense
             </button>
             
