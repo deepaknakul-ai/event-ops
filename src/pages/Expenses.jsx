@@ -19,6 +19,7 @@ import { needsPartnerApproval } from '../utils/partnership';
 import { buildExpenseMaster } from '../utils/expenseMaster';
 import { localDateKey } from '../utils/expenseReview/attendance';
 import { approvalBlockReason, bulkApprovalReport } from '../utils/expenseReview/approvalChecks';
+import ExpenseApprovalReview from '../components/expenses/ExpenseApprovalReview';
 
 // Small reusable component to show proof badge/link
 const ProofBadge = ({ proof_url }) => {
@@ -33,7 +34,7 @@ const ProofBadge = ({ proof_url }) => {
 
 const isExpenseExcludedStatus = (status) => status === 'Rejected' || status === 'Disapproved';
 
-const Expenses = ({ expenses, projects, user, role, db, appId, advances = [], payouts = [], currentEmpId, employees = [], logAction, expenseCats: expenseCatsProp, lockedFYs = [], orgSettings = null, partnership = null }) => {
+const Expenses = ({ expenses, projects, user, role, db, appId, advances = [], payouts = [], currentEmpId, employees = [], timeLogs = [], logAction, expenseCats: expenseCatsProp, lockedFYs = [], orgSettings = null, partnership = null }) => {
   const expenseCats = expenseCatsProp || EXPENSE_CATS;
   const [viewMode, setViewMode] = useState('submit');
   const [batchList, setBatchList] = useState([]);
@@ -68,12 +69,7 @@ const Expenses = ({ expenses, projects, user, role, db, appId, advances = [], pa
   const historyItemsPerPage = 20;
   const [ledgerPage, setLedgerPage] = useState(1);
   const ledgerItemsPerPage = 20;
-  const [approvalsPage, setApprovalsPage] = useState(1);
-  const approvalsItemsPerPage = 20;
-  const [approvalFilters, setApprovalFilters] = useState({ employee: '', project: '' });
   const [deleteConfirm, setDeleteConfirm] = useState({ isOpen: false, title: '', message: '', onConfirm: () => {} });
-  const [selectedApprovalIds, setSelectedApprovalIds] = useState([]);
-  const [approvalsStatusTab, setApprovalsStatusTab] = useState('Pending');
 
   // Proof upload state
   const proofInputRef = useRef(null);
@@ -358,12 +354,6 @@ const Expenses = ({ expenses, projects, user, role, db, appId, advances = [], pa
     return done;
   };
 
-  // Old approvals screen (removed in Task 6): run the handler, then clear the ids that were changed.
-  const runOldBulk = async (handler) => {
-    const done = await handler(selectedApprovalIds);
-    if (done.length > 0) setSelectedApprovalIds(selectedApprovalIds.filter(id => !done.includes(id)));
-  };
-
   const handleSubmitClarification = async (exp) => {
     const response = await promptDialog('Add clarification (required):', exp.clarification_response || '');
     if (!response) return;
@@ -525,44 +515,6 @@ const Expenses = ({ expenses, projects, user, role, db, appId, advances = [], pa
     const start = (ledgerPage - 1) * ledgerItemsPerPage;
     return last30DaysExpenses.slice(start, start + ledgerItemsPerPage);
   }, [last30DaysExpenses, ledgerPage]);
-
-  const approvalsExpenses = useMemo(() => {
-    return expenses.filter(e => {
-      if (e.status !== approvalsStatusTab) return false;
-      if (approvalFilters.employee && e.employee_id !== approvalFilters.employee) return false;
-      if (approvalFilters.project && e.project_id !== approvalFilters.project) return false;
-      return true;
-    }).sort((a, b) => new Date(b.date) - new Date(a.date));
-  }, [expenses, approvalFilters, approvalsStatusTab]);
-
-  useEffect(() => {
-    setSelectedApprovalIds([]);
-  }, [approvalsPage, approvalFilters, approvalsExpenses.length, viewMode, approvalsStatusTab]);
-
-  const paginatedApprovals = useMemo(() => {
-    const start = (approvalsPage - 1) * approvalsItemsPerPage;
-    return approvalsExpenses.slice(start, start + approvalsItemsPerPage);
-  }, [approvalsExpenses, approvalsPage]);
-
-  const approvalPageIds = useMemo(() => paginatedApprovals.map(exp => exp.id), [paginatedApprovals]);
-  const allPageSelected = approvalPageIds.length > 0 && approvalPageIds.every(id => selectedApprovalIds.includes(id));
-
-  const toggleSelectAllOnPage = () => {
-    if (allPageSelected) {
-      setSelectedApprovalIds(selectedApprovalIds.filter(id => !approvalPageIds.includes(id)));
-      return;
-    }
-    const merged = new Set([...selectedApprovalIds, ...approvalPageIds]);
-    setSelectedApprovalIds(Array.from(merged));
-  };
-
-  const toggleSelectOne = (id) => {
-    if (selectedApprovalIds.includes(id)) {
-      setSelectedApprovalIds(selectedApprovalIds.filter(itemId => itemId !== id));
-      return;
-    }
-    setSelectedApprovalIds([...selectedApprovalIds, id]);
-  };
 
   const totalAdvanced = useMemo(() => myAdvances.reduce((acc, curr) => acc + parseFloat(curr.amount || 0), 0), [myAdvances]);
   const totalPayouts = useMemo(() => myPayouts.reduce((acc, curr) => acc + parseFloat(curr.amount || 0), 0), [myPayouts]);
@@ -905,184 +857,13 @@ const Expenses = ({ expenses, projects, user, role, db, appId, advances = [], pa
       )}
 
       {viewMode === 'approvals' && (
-        <div className="space-y-4">
-            <h3 className="font-bold text-slate-700 text-lg">{approvalsStatusTab} Expenses</h3>
-            <div className="flex flex-wrap gap-2">
-              {['Pending', 'Clarification', 'Disapproved'].map(status => (
-                <button
-                  key={status}
-                  onClick={() => { setApprovalsStatusTab(status); setApprovalsPage(1); }}
-                  className={`px-3 py-1 text-sm rounded border ${approvalsStatusTab === status ? 'bg-indigo-100 text-indigo-700 border-indigo-200 font-medium' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'}`}
-                >
-                  {status}
-                </button>
-              ))}
-            </div>
-            <div className="bg-white p-4 rounded-xl shadow-sm border border-slate-200">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-500 mb-1">Filter by Employee</label>
-                  <select className="w-full rounded border p-2 text-sm text-black" value={approvalFilters.employee} onChange={e => setApprovalFilters({...approvalFilters, employee: e.target.value})}>
-                    <option value="">All Employees</option>
-                    {[...new Map(expenses.filter(e => e.status === approvalsStatusTab).map(e => [e.employee_id, employees.find(emp => emp.id === e.employee_id)])).values()].filter(Boolean).map(e => <option key={e.id} value={e.id}>{e.name}</option>)}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-500 mb-1">Filter by Project</label>
-                  <select className="w-full rounded border p-2 text-sm text-black" value={approvalFilters.project} onChange={e => setApprovalFilters({...approvalFilters, project: e.target.value})}>
-                    <option value="">All Projects</option>
-                    {[...new Map(expenses.filter(e => e.status === approvalsStatusTab && !e.is_general).map(e => [e.project_id, projects.find(p => p.id === e.project_id)])).values()].filter(Boolean).map(p => <option key={p.id} value={p.id}>{p.project_name}</option>)}
-                  </select>
-                </div>
-              </div>
-            </div>
-              {approvalsStatusTab === 'Pending' && (
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="text-sm text-slate-600">Selected: {selectedApprovalIds.length}</div>
-                <button onClick={() => runOldBulk(handleBulkApprove)} className="rounded bg-green-600 px-3 py-1.5 text-sm text-white hover:bg-green-700">Approve Selected</button>
-                <button onClick={() => runOldBulk(handleBulkClarify)} className="rounded bg-amber-600 px-3 py-1.5 text-sm text-white hover:bg-amber-700">Clarify Selected</button>
-                <button onClick={() => runOldBulk(handleBulkDisapprove)} className="rounded bg-red-600 px-3 py-1.5 text-sm text-white hover:bg-red-700">Disapprove Selected</button>
-              </div>
-              )}
-            {/* Mobile card layout for approvals */}
-            <div className="md:hidden space-y-3">
-              {paginatedApprovals.map(exp => (
-                <div key={exp.id} className="bg-white rounded-xl shadow-sm border border-slate-200 p-4">
-                  <div className="flex items-start justify-between gap-2 mb-2">
-                    <div className="flex items-center gap-2">
-                      {approvalsStatusTab === 'Pending' && (
-                        <input type="checkbox" checked={selectedApprovalIds.includes(exp.id)} onChange={() => toggleSelectOne(exp.id)} className="mt-0.5" />
-                      )}
-                      <div>
-                        <div className="font-semibold text-slate-800">{employees.find(e => e.id === exp.employee_id)?.name || 'Unknown'}</div>
-                        <div className="text-xs text-slate-500">{new Date(exp.date).toLocaleDateString()}</div>
-                      </div>
-                    </div>
-                    <div className="text-right">
-                      <div className="text-lg font-bold text-slate-900">{formatCurrency(exp.amount)}</div>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 mb-2">
-                    <span className="text-xs bg-slate-100 text-slate-700 px-2 py-0.5 rounded font-medium">{exp.category}</span>
-                    {exp.is_general
-                      ? <span className="text-orange-600 bg-orange-50 px-2 py-0.5 rounded text-xs">General Ops</span>
-                      : <span className="text-xs text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded">{projects.find(p=>p.id===exp.project_id)?.project_name || 'Unknown'}</span>
-                    }
-                  </div>
-                  {exp.remarks && <div className="text-xs text-slate-500 mb-2">{exp.remarks}</div>}
-                  {exp.proof_url ? (
-                    <a href={exp.proof_url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 mb-2 px-3 py-1.5 text-xs font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-lg hover:bg-indigo-100 transition" title="View attached proof">
-                      {exp.proof_url.toLowerCase().includes('.pdf') ? <FileText size={13} /> : <ImageIcon size={13} />} View Proof
-                    </a>
-                  ) : (
-                    <div className="text-xs text-slate-300 mb-2">No proof attached</div>
-                  )}
-                  {exp.clarification_request && <div className="text-xs text-amber-700 mb-1">Clarification asked: {exp.clarification_request}</div>}
-                  {exp.clarification_response && <div className="text-xs text-amber-700 mb-1">Clarification submitted: {exp.clarification_response}</div>}
-                  {exp.disapproved_reason && <div className="text-xs text-red-600 mb-1">Disapproved: {exp.disapproved_reason}</div>}
-                  <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
-                    {approvalsStatusTab === 'Pending' && (<>
-                      <button onClick={() => handleApprove(exp.id)} className="flex-1 flex items-center justify-center gap-1 py-1.5 text-sm text-green-700 bg-green-50 hover:bg-green-100 rounded font-medium"><CheckCircle size={15}/> Approve</button>
-                      <button onClick={() => handleRequestClarification(exp.id)} className="flex-1 flex items-center justify-center gap-1 py-1.5 text-sm text-amber-700 bg-amber-50 hover:bg-amber-100 rounded font-medium"><AlertCircle size={15}/> Clarify</button>
-                      <button onClick={() => handleDisapprove(exp.id)} className="flex-1 flex items-center justify-center gap-1 py-1.5 text-sm text-red-700 bg-red-50 hover:bg-red-100 rounded font-medium"><X size={15}/> Reject</button>
-                    </>)}
-                    {approvalsStatusTab === 'Clarification' && (<>
-                      <button onClick={() => handleApprove(exp.id)} className="flex-1 flex items-center justify-center gap-1 py-1.5 text-sm text-green-700 bg-green-50 hover:bg-green-100 rounded font-medium"><CheckCircle size={15}/> Approve</button>
-                      <button onClick={() => handleDisapprove(exp.id)} className="flex-1 flex items-center justify-center gap-1 py-1.5 text-sm text-red-700 bg-red-50 hover:bg-red-100 rounded font-medium"><X size={15}/> Reject</button>
-                    </>)}
-                    {approvalsStatusTab === 'Disapproved' && (
-                      <button onClick={() => handleApprove(exp.id)} className="flex-1 flex items-center justify-center gap-1 py-1.5 text-sm text-green-700 bg-green-50 hover:bg-green-100 rounded font-medium"><CheckCircle size={15}/> Approve</button>
-                    )}
-                  </div>
-                </div>
-              ))}
-              {approvalsExpenses.length === 0 && <div className="p-8 text-center text-slate-400">No expenses found.</div>}
-            </div>
-            {/* Desktop table layout for approvals */}
-            <div className="hidden md:block bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-sm">
-                    <thead className="bg-slate-50 text-slate-700 font-semibold">
-                        <tr>
-                      <th className="p-4 w-10 text-center">
-                        <input type="checkbox" checked={allPageSelected} onChange={toggleSelectAllOnPage} />
-                      </th>
-                            <th className="p-4">Date</th>
-                            <th className="p-4">Employee</th>
-                            <th className="p-4">Project / Type</th>
-                            <th className="p-4">Category</th>
-                            <th className="p-4 text-center">Proof</th>
-                            <th className="p-4 text-right">Amount</th>
-                            <th className="p-4 text-center">Actions</th>
-                        </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                        {paginatedApprovals.map(exp => (
-                            <tr key={exp.id} className="text-slate-800">
-                        <td className="p-4 text-center">
-                          {approvalsStatusTab === 'Pending' && (
-                            <input type="checkbox" checked={selectedApprovalIds.includes(exp.id)} onChange={() => toggleSelectOne(exp.id)} />
-                          )}
-                        </td>
-                                <td className="p-4 whitespace-nowrap">{new Date(exp.date).toLocaleDateString()}</td>
-                                <td className="p-4 font-medium">{employees.find(e => e.id === exp.employee_id)?.name || 'Unknown'}</td>
-                                <td className="p-4 text-black">{exp.is_general ? <span className="text-orange-600 bg-orange-50 px-2 py-0.5 rounded text-xs">General Ops</span> : projects.find(p=>p.id===exp.project_id)?.project_name}</td>
-                                <td className="p-4">
-                                    <div>{exp.category}</div>
-                                    <div className="text-xs text-slate-400">{exp.remarks}</div>
-                          {exp.clarification_request && <div className="text-xs text-amber-700 mt-1">Clarification asked: {exp.clarification_request}</div>}
-                          {exp.clarification_response && <div className="text-xs text-amber-700">Clarification submitted: {exp.clarification_response}</div>}
-                          {exp.disapproved_reason && <div className="text-xs text-red-600 mt-1">Disapproved: {exp.disapproved_reason}</div>}
-                                </td>
-                                <td className="p-4 text-center">
-                                  {exp.proof_url ? (
-                                    <a href={exp.proof_url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-lg hover:bg-indigo-100 transition" title="View attached proof">
-                                      {exp.proof_url.toLowerCase().includes('.pdf') ? <FileText size={13} /> : <ImageIcon size={13} />} View
-                                    </a>
-                                  ) : (
-                                    <span className="text-xs text-slate-300">—</span>
-                                  )}
-                                </td>
-                                <td className="p-4 text-right font-bold whitespace-nowrap">{formatCurrency(exp.amount)}</td>
-                                <td className="p-4 text-center">
-                                    {approvalsStatusTab === 'Pending' && (
-                                      <div className="flex items-center justify-center gap-2">
-                                          <button onClick={() => handleApprove(exp.id)} className="p-1 text-green-600 hover:bg-green-50 rounded" title="Approve"><CheckCircle size={18}/></button>
-                                          <button onClick={() => handleRequestClarification(exp.id)} className="p-1 text-amber-600 hover:bg-amber-50 rounded" title="Request Clarification"><AlertCircle size={18}/></button>
-                                          <button onClick={() => handleDisapprove(exp.id)} className="p-1 text-red-600 hover:bg-red-50 rounded" title="Disapprove"><X size={18}/></button>
-                                      </div>
-                                    )}
-                                    {approvalsStatusTab === 'Clarification' && (
-                                      <div className="flex items-center justify-center gap-2">
-                                          <button onClick={() => handleApprove(exp.id)} className="p-1 text-green-600 hover:bg-green-50 rounded" title="Approve"><CheckCircle size={18}/></button>
-                                          <button onClick={() => handleDisapprove(exp.id)} className="p-1 text-red-600 hover:bg-red-50 rounded" title="Disapprove"><X size={18}/></button>
-                                      </div>
-                                    )}
-                                    {approvalsStatusTab === 'Disapproved' && (
-                                      <div className="flex items-center justify-center gap-2">
-                                          <button onClick={() => handleApprove(exp.id)} className="p-1 text-green-600 hover:bg-green-50 rounded" title="Approve"><CheckCircle size={18}/></button>
-                                      </div>
-                                    )}
-                                </td>
-                            </tr>
-                        ))}
-                    </tbody>
-                </table>
-                {approvalsExpenses.length === 0 && <div className="p-8 text-center text-slate-400">No expenses found.</div>}
-              </div>
-            </div>
-            {approvalsExpenses.length > approvalsItemsPerPage && (
-              <div className="flex items-center justify-between p-4 border-t bg-white bg-slate-50 border-slate-200">
-                  <div className="text-sm text-slate-500">
-                      Showing {Math.min((approvalsPage - 1) * approvalsItemsPerPage + 1, approvalsExpenses.length)} to {Math.min(approvalsPage * approvalsItemsPerPage, approvalsExpenses.length)} of {approvalsExpenses.length} results
-                  </div>
-                  <div className="flex gap-2">
-                      <button onClick={() => setApprovalsPage(p => Math.max(1, p - 1))} disabled={approvalsPage === 1} className="px-3 py-1 rounded border bg-indigo-600 text-white hover:bg-indigo-700 border-indigo-600 disabled:opacity-50 text-sm">Previous</button>
-                      <button onClick={() => setApprovalsPage(p => Math.min(Math.ceil(approvalsExpenses.length / approvalsItemsPerPage), p + 1))} disabled={approvalsPage === Math.ceil(approvalsExpenses.length / approvalsItemsPerPage)} className="px-3 py-1 rounded border bg-indigo-600 text-white hover:bg-indigo-700 border-indigo-600 disabled:opacity-50 text-sm">Next</button>
-                  </div>
-              </div>
-            )}
-        </div>
+        <ExpenseApprovalReview
+          expenses={expenses} projects={projects} employees={employees} timeLogs={timeLogs}
+          advances={advances} payouts={payouts} role={role} user={user} currentEmpId={currentEmpId}
+          orgSettings={orgSettings} partnership={partnership} lockedFYs={lockedFYs}
+          onApprove={handleApprove} onClarify={handleRequestClarification} onReject={handleDisapprove}
+          onBulkApprove={handleBulkApprove} onBulkClarify={handleBulkClarify} onBulkReject={handleBulkDisapprove}
+        />
       )}
 
       {viewMode === 'history' && (
