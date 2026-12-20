@@ -55,7 +55,7 @@ describe('filterClaims', () => {
 });
 
 describe('groupClaims', () => {
-  const projectsById = new Map([['A', { id: 'A', name: 'Alpha' }], ['B', { id: 'B', name: 'Beta' }]]);
+  const projectsById = new Map([['A', { id: 'A', project_name: 'Alpha' }], ['B', { id: 'B', project_name: 'Beta' }]]);
   const submitterOf = (c) => ({ key: c.employee_id, name: c.employee_id === 'e1' ? 'Rahul' : 'Asha' });
   const ctx = { projectsById, submitterOf };
   const mk = (id, project_id, date, amount, extra = {}) => ({

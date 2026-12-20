@@ -94,7 +94,7 @@ export function groupClaims(claims, by, ctx) {
   }
   const groups = [...known].map(([id, v]) => {
     const p = ctx.projectsById.get(id);
-    return makeGroup(id, 'project', p.name || p.title || id, v);
+    return makeGroup(id, 'project', p.project_name || p.name || p.title || id, v);
   }).sort((a, b) => a.oldestDate.localeCompare(b.oldestDate) || a.title.localeCompare(b.title));
   if (missing.length) groups.push(makeGroup('__missing__', 'missing-project', 'Unknown project', missing));
   if (general.length) groups.push(makeGroup(GENERAL_KEY, 'general', 'General Ops (no project)', general));
