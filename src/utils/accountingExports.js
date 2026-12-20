@@ -105,7 +105,7 @@ const b2clLimit = (date) => (String(date || '').slice(0, 10) < '2024-08-01' ? 25
 // GST rates a return accepts. A rate worked out from typed amounts is only ever
 // approximately one of these (paise rounding), so it is matched to the nearest.
 const GST_RATES = [0, 0.1, 0.25, 1, 1.5, 3, 5, 6, 7.5, 12, 18, 28, 40];
-const standardRate = (rate) => GST_RATES.find((r) => Math.abs(r - rate) <= 0.5 && (r > 0) === (rate > 0));
+export const standardRate = (rate) => GST_RATES.find((r) => Math.abs(r - rate) <= 0.5 && (r > 0) === (rate > 0));
 
 const paise = (n) => Math.round(((Number(n) || 0) + Number.EPSILON) * 100) / 100;
 const portalDate = (d) => {
@@ -114,7 +114,7 @@ const portalDate = (d) => {
 };
 // 15 chars: 2-digit state, 10-char PAN, entity char, 'Z', check char.
 const isRegisteredGstin = (gstin) => /^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(String(gstin || '').trim().toUpperCase());
-const rateOf = (taxable, tax) => (Number(taxable) > 0 && Number(tax) > 0 ? +((Number(tax) / Number(taxable)) * 100).toFixed(2) : 0);
+export const rateOf = (taxable, tax) => (Number(taxable) > 0 && Number(tax) > 0 ? +((Number(tax) / Number(taxable)) * 100).toFixed(2) : 0);
 
 /**
  * A credit note as one slab per GST rate. Notes store amounts only, not a rate:
@@ -122,7 +122,7 @@ const rateOf = (taxable, tax) => (Number(taxable) > 0 && Number(tax) > 0 ? +((Nu
  * - otherwise, against a mixed-rate invoice: split across that invoice's rates;
  * - otherwise one slab at the worked-out rate, marked `odd` for the user to check.
  */
-const noteSlabs = (n) => {
+export const noteSlabs = (n) => {
   const heads = { igst: Number(n.igst || 0), cgst: Number(n.cgst || 0), sgst: Number(n.sgst || 0) };
   const worked = rateOf(n.taxable, n.gst);
   const rate = Number(n.gst || 0) > 0 && !(Number(n.taxable) > 0) ? undefined : standardRate(worked);

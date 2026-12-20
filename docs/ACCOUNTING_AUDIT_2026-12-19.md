@@ -28,7 +28,8 @@ Rules 3 and 4 are how findings 1, 12 and 29 were settled: a year's profit can no
 
 Still open among the serious findings:
 
-- **30, and the rest of 16**: the GST views on the Reports page still differ from the GST tab in Accounting, and still count purchase-order GST.
+- **30, and the rest of 16** are fixed (not yet committed when this line was written): the GST tab in Accounting and the three GST views on the Reports page (monthly, rate-wise, ITC register) now read one shared calculation (`src/utils/gstReturnData.js`), so their totals are the filed figures. Purchase-order GST and uninvoiced work are no longer counted in any of them, credit and debit notes are, and the ITC register no longer uses the "Take in Ledger" tick. The GST tab also leaves out draft and voided vendor invoices, as the books do.
+- Left for the owner: a vendor invoice saved on a purchase order the old way (before purchase invoices existed) is in the books but not in the GST return. The GST tab and the Reports views now name each one and say to press "Convert to PI" on the Outsourcing page. The filed figures were not changed for these.
 - **10** is closed: cancelling an invoice of a closed year is refused, and the message says to raise a credit note in the current year.
 
 The fixes stop these problems from happening again. They do not repair records already saved wrongly (for example prices already wiped, payments already saved twice, or an invoice already edited to the wrong amount). The medium and minor findings have not been worked through.

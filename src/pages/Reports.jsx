@@ -8,13 +8,17 @@ import { FileText, Mail, MessageCircle, TrendingUp, AlertCircle } from 'lucide-r
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import * as XLSX from '@e965/xlsx';
-import { formatCurrency, getProjectGrandTotal, getProjectGST, getFinancialYear, getEffectivePOCost, getProjectGSTBreakdown, getPackageGstSummary, getGSTR1Category, fmtDate, round2, isProjectInvoiced, sumLogisticsRecord, isActiveTaxInvoice } from '../utils/helpers';
+import { formatCurrency, getProjectGrandTotal, getProjectGST, getFinancialYear, getEffectivePOCost, getPackageGstSummary, getGSTR1Category, fmtDate, round2, isProjectInvoiced, sumLogisticsRecord, isActiveTaxInvoice } from '../utils/helpers';
 import { GST_STATE_CODES } from '../utils/constants';
-import { purchaseGstSplit } from '../utils/aiAccountant';
 import { can } from '../utils/permissions';
 import { drawColumn } from '../utils/pdf/layout';
 import { buildMergedSnapshot, findPartyRow } from '../utils/reportSnapshot';
+import { buildGstReturnData, poInvoicesNotice } from '../utils/gstReturnData';
+import { dateRangeFilter, gstMonthlyRows, gstRatewiseRows, itcRegisterRows } from '../utils/gstReportViews';
 
+const GST_VIEWS = ['gst_report', 'gst_ratewise', 'itc_register'];
+// A column of counts ("Invoices Count") is a whole number, not rupees.
+const isCountColumn = (key) => /count$/i.test(String(key));
 const isExpenseExcludedStatus = (status) => status === 'Rejected' || status === 'Disapproved';
 
 const fysInRange = (startDate, endDate) => {
@@ -55,6 +59,7 @@ const Reports = ({
   fiscalYearClosings = [],
   journalEntries = [],
   partyAccounts = [],   // M-5: stable party name registry
+  orgGstin = '',
   role,
 }) => {
   const [reportType, setReportType] = useState('ledger');
@@ -93,6 +98,14 @@ const Reports = ({
       manualJournalEntries: journalEntries,
     });
   }, [startDate, endDate, clients, projects, taxInvoices, purchaseInvoices, payments, vendorPayments, payouts, expenses, advances, employees, chartOfAccounts, openingBalances, fiscalYearClosings, journalEntries, partyAccounts]);
+
+  // The three GST views are built from the SAME data as Accounting > GST (the
+  // figures that are filed), for the From / To dates chosen here.
+  const isGstView = GST_VIEWS.includes(reportType);
+  const gstData = useMemo(() => (isGstView ? buildGstReturnData({
+    taxInvoices, purchaseInvoices, projects, clients, manualJournalEntries: journalEntries, orgGstin,
+    inPeriod: dateRangeFilter(startDate, endDate),
+  }) : null), [isGstView, taxInvoices, purchaseInvoices, projects, clients, journalEntries, orgGstin, startDate, endDate]);
 
   // M-5: lookup by stable accountId first; fall back to name-based key for legacy rows.
   const getPartyBalanceFromSnapshot = (entityName, entityId) => findPartyRow(accountingSnapshot, { id: entityId, name: entityName })?.balance || 0;
@@ -864,56 +877,8 @@ const Reports = ({
     }
 
     // --- 12. GST Report — Monthly Output vs Input GST ---
-    if (reportType === 'gst_report') {
-      const s = startDate ? new Date(startDate) : null;
-      const e = endDate ? new Date(endDate) : null;
-      if (e) e.setHours(23, 59, 59, 999);
-
-      const monthlyData = {};
-
-      // Output GST from issued tax invoices (tax point = invoice_date, not project end_date).
-      taxInvoices
-        .filter(inv => isActiveTaxInvoice(inv.status) && inv.invoice_date)
-        .forEach(inv => {
-          const date = new Date(inv.invoice_date);
-          if (s && date < s) return;
-          if (e && date > e) return;
-          const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
-          if (!monthlyData[key]) monthlyData[key] = { Month: key, 'Output GST': 0, 'Input GST (POs)': 0, 'Net GST Liability': 0, Projects: 0 };
-          monthlyData[key]['Output GST'] += parseFloat(inv.gst_amount || 0);
-          monthlyData[key].Projects += 1;
-        });
-
-      // Input GST from Purchase Orders
-      projects.forEach(p => {
-        if (!p.purchase_orders) return;
-        p.purchase_orders.forEach(po => {
-          if (po.status === 'Cancelled') return;
-          const date = new Date(po.date || p.start_date);
-          if (s && date < s) return;
-          if (e && date > e) return;
-          const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
-          if (!monthlyData[key]) monthlyData[key] = { Month: key, 'Output GST': 0, 'Input GST (POs)': 0, 'Net GST Liability': 0, Projects: 0 };
-          // Use cost waterfall: invoice GST if Accepted/Verified, else PO GST
-          monthlyData[key]['Input GST (POs)'] += getEffectivePOCost(po).gst;
-        });
-      });
-
-      return Object.keys(monthlyData)
-        .sort()
-        .map(key => {
-          const row = monthlyData[key];
-          const [y, m] = key.split('-');
-          const label = new Date(+y, +m - 1).toLocaleString('default', { month: 'short', year: 'numeric' });
-          return {
-            Month: label,
-            'Output GST': row['Output GST'],
-            'Input GST (POs)': row['Input GST (POs)'],
-            'Net GST Liability': row['Output GST'] - row['Input GST (POs)'],
-            'Projects Count': row.Projects,
-          };
-        });
-    }
+    // Same data as Accounting > GST (the filed figures): see gstData above.
+    if (reportType === 'gst_report') return gstData ? gstMonthlyRows(gstData) : [];
 
     // --- 13. P&L Timeline — Profit per Project ---
     if (reportType === 'pnl_timeline') {
@@ -1090,189 +1055,14 @@ const Reports = ({
         });
     }
 
-    // --- 16. ITC Register (Input Tax Credit from POs & Purchase Invoices) ---
-    if (reportType === 'itc_register') {
-      const s = startDate ? new Date(startDate) : null;
-      const e = endDate ? new Date(endDate) : null;
-      if (e) e.setHours(23, 59, 59, 999);
-
-      const rows = [];
-
-      // From Purchase Invoices (highest accuracy - actual tax invoices received)
-      purchaseInvoices.forEach(pi => {
-        if (pi.status === 'Rejected') return;
-        const vendor = clients.find(c => c.id === pi.vendor_id);
-        const d = new Date(pi.invoice_date || pi.created_at);
-        if (s && d < s) return;
-        if (e && d > e) return;
-        const gstAmt = parseFloat(pi.gst_amount || 0);
-        // Prefer the split stored on the PI (4a); derive from stored supply_type
-        // otherwise; legacy PIs (no supply_type) show the lump only.
-        const split = purchaseGstSplit(gstAmt, pi.supply_type || 'unknown');
-        rows.push({
-          Date: pi.invoice_date || '—',
-          Source: 'Purchase Invoice',
-          'Doc No': pi.pi_no || '—',
-          'Vendor Inv Ref': pi.invoice_ref || '—',
-          Vendor: vendor?.name || pi.vendor_name || '—',
-          'Vendor GSTIN': vendor?.gstin || '—',
-          Description: pi.description || pi.pi_no || '—',
-          'Taxable Amount': parseFloat(pi.amount || 0),
-          'GST (Input)': gstAmt,
-          CGST: split.cgst,
-          SGST: split.sgst,
-          IGST: split.igst,
-          'Total': parseFloat(pi.amount || 0) + gstAmt,
-          Status: pi.status || 'Active',
-          'Eligible ITC': pi.include_in_ledger ? 'Yes' : 'No',
-        });
-      });
-
-      // From Project POs (where vendor invoice is Accepted/Verified — ITC eligible)
-      projects.forEach(p => {
-        (p.purchase_orders || []).forEach(po => {
-          if (po.status === 'Cancelled') return;
-          const inv = po.vendor_invoice;
-          // Only include POs with accepted/verified vendor invoices (actual ITC)
-          // or all POs if no PI already covers this (via linked_po_id check)
-          const piCoversThisPO = purchaseInvoices.some(pi =>
-            pi.status !== 'Rejected' && (
-              (po.id && pi.linked_po_id === po.id) ||
-              pi.linked_po_id === `${p.id}::${po.po_no}`
-            )
-          );
-          if (piCoversThisPO) return; // Already counted via PI
-          const vendor = clients.find(c => c.id === po.vendor_id);
-          const d = new Date(po.date || p.start_date);
-          if (s && d < s) return;
-          if (e && d > e) return;
-          const eff = getEffectivePOCost(po);
-          const hasActualInvoice = inv && (inv.status === 'Accepted' || inv.status === 'Verified');
-          rows.push({
-            Date: po.date || p.start_date || '—',
-            Source: hasActualInvoice ? 'PO (Invoice Verified)' : 'PO (Committed)',
-            'Doc No': po.po_no || '—',
-            'Vendor Inv Ref': inv?.invoice_ref || '—',
-            Vendor: vendor?.name || po.vendor_name || '—',
-            'Vendor GSTIN': vendor?.gstin || '—',
-            Description: `PO for: ${p.project_name}`,
-            'Taxable Amount': eff.base,
-            'GST (Input)': eff.gst,
-            CGST: 0, // PO GST has no stored place-of-supply — kept as lump input
-            SGST: 0,
-            IGST: 0,
-            'Total': eff.total,
-            Status: po.status || 'Draft',
-            'Eligible ITC': hasActualInvoice ? 'Yes' : 'Pending',
-          });
-        });
-      });
-
-      rows.sort((a, b) => new Date(a.Date) - new Date(b.Date));
-
-      if (rows.length === 0) return rows;
-
-      const totalTaxable = rows.reduce((s, r) => s + r['Taxable Amount'], 0);
-      const totalGST = rows.reduce((s, r) => s + r['GST (Input)'], 0);
-      const totalCgst = rows.reduce((s, r) => s + (r.CGST || 0), 0);
-      const totalSgst = rows.reduce((s, r) => s + (r.SGST || 0), 0);
-      const totalIgst = rows.reduce((s, r) => s + (r.IGST || 0), 0);
-      const eligibleITC = rows.filter(r => r['Eligible ITC'] === 'Yes').reduce((s, r) => s + r['GST (Input)'], 0);
-
-      rows.push({
-        Date: '—', Source: 'TOTAL', 'Doc No': '', 'Vendor Inv Ref': '', Vendor: '', 'Vendor GSTIN': '',
-        Description: `${rows.length} entries`,
-        'Taxable Amount': totalTaxable,
-        'GST (Input)': totalGST,
-        CGST: totalCgst,
-        SGST: totalSgst,
-        IGST: totalIgst,
-        Total: totalTaxable + totalGST,
-        Status: '',
-        'Eligible ITC': `Confirmed: ₹${eligibleITC.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`,
-        _isTotal: true,
-      });
-
-      return rows;
-    }
+    // --- 16. ITC Register: vendor invoices in force, less debit notes ---
+    if (reportType === 'itc_register') return gstData ? itcRegisterRows(gstData) : [];
 
     // --- 17. GST Rate-wise Breakup ---
-    if (reportType === 'gst_ratewise') {
-      const s = startDate ? new Date(startDate) : null;
-      const e = endDate ? new Date(endDate) : null;
-      if (e) e.setHours(23, 59, 59, 999);
-
-      // Build rate buckets for output GST
-      const outputBuckets = {}; // key = gstRate
-      const inputBuckets = {};
-
-      projects
-        .filter(p => ['Completed', 'Closed'].includes(p.status))
-        .forEach(p => {
-          const d = new Date(p.invoice_date || p.end_date);
-          if (s && d < s) return;
-          if (e && d > e) return;
-          const gstBD = getProjectGSTBreakdown(p, '', '');
-          gstBD.items.forEach(item => {
-            const rate = item.gstRate;
-            if (!outputBuckets[rate]) outputBuckets[rate] = { taxable: 0, gst: 0, count: 0 };
-            outputBuckets[rate].taxable += item.taxable;
-            outputBuckets[rate].gst += (item.igstAmt || item.cgstAmt + item.sgstAmt);
-            outputBuckets[rate].count += 1;
-          });
-        });
-
-      // Input from POs + Purchase Invoices
-      purchaseInvoices.filter(pi => pi.status !== 'Rejected').forEach(pi => {
-        const d = new Date(pi.invoice_date || pi.created_at);
-        if (s && d < s) return;
-        if (e && d > e) return;
-        const base = parseFloat(pi.amount || 0);
-        const gst = parseFloat(pi.gst_amount || 0);
-        const rate = base > 0 ? Math.round((gst / base) * 100) : 0;
-        if (!inputBuckets[rate]) inputBuckets[rate] = { taxable: 0, gst: 0 };
-        inputBuckets[rate].taxable += base;
-        inputBuckets[rate].gst += gst;
-      });
-      projects.forEach(p => {
-        (p.purchase_orders || []).forEach(po => {
-          if (po.status === 'Cancelled') return;
-          const piCovers = purchaseInvoices.some(pi =>
-            pi.status !== 'Rejected' && (
-              (po.id && pi.linked_po_id === po.id) ||
-              pi.linked_po_id === `${p.id}::${po.po_no}`
-            )
-          );
-          if (piCovers) return;
-          const d = new Date(po.date || p.start_date);
-          if (s && d < s) return;
-          if (e && d > e) return;
-          const eff = getEffectivePOCost(po);
-          const rate = eff.base > 0 ? Math.round((eff.gst / eff.base) * 100) : 0;
-          if (!inputBuckets[rate]) inputBuckets[rate] = { taxable: 0, gst: 0 };
-          inputBuckets[rate].taxable += eff.base;
-          inputBuckets[rate].gst += eff.gst;
-        });
-      });
-
-      const allRates = [...new Set([...Object.keys(outputBuckets).map(Number), ...Object.keys(inputBuckets).map(Number)])].sort((a, b) => a - b);
-
-      return allRates.map(rate => {
-        const out = outputBuckets[rate] || { taxable: 0, gst: 0 };
-        const inp = inputBuckets[rate] || { taxable: 0, gst: 0 };
-        return {
-          'GST Rate': `${rate}%`,
-          'Output Taxable': out.taxable,
-          'Output GST': out.gst,
-          'Input Taxable': inp.taxable,
-          'Input GST (ITC)': inp.gst,
-          'Net GST Payable': out.gst - inp.gst,
-        };
-      });
-    }
+    if (reportType === 'gst_ratewise') return gstData ? gstRatewiseRows(gstData) : [];
 
     return [];
-  }, [reportType, filterId, selectedProjId, partyInvoiceFilter, startDate, endDate, projects, clients, payments, expenses, employees, vendorPayments, purchaseInvoices, accountingSnapshot]);
+  }, [reportType, filterId, selectedProjId, partyInvoiceFilter, startDate, endDate, projects, clients, payments, expenses, employees, vendorPayments, purchaseInvoices, taxInvoices, accountingSnapshot, gstData]);
 
   // --- Export Functions ---
   const exportPDF = () => {
@@ -1308,7 +1098,7 @@ const Reports = ({
     // Filter out internal keys like _isTotal
     const headers = Object.keys(reportData[0]).filter(k => !k.startsWith('_'));
     const data = reportData.map(row => headers.map(h => {
-        if(typeof row[h] === 'number') return row[h].toFixed(2);
+        if(typeof row[h] === 'number') return isCountColumn(h) ? String(row[h]) : row[h].toFixed(2);
         return row[h];
     }));
 
@@ -1531,19 +1321,30 @@ const Reports = ({
         </div>
       )}
 
+      {isGstView && (
+        <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+          These figures are the same as Accounting &gt; GST for the same dates: output GST from tax invoices raised, input GST from vendor invoices entered, less credit and debit notes. A purchase order the vendor has not invoiced, and work not yet invoiced, are not counted.
+        </div>
+      )}
+      {isGstView && gstData && poInvoicesNotice(gstData.poInvoicesNotInReturn) && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+          {poInvoicesNotice(gstData.poInvoicesNotInReturn)}
+        </div>
+      )}
+
       {/* GST Bar Chart */}
       {reportType === 'gst_report' && reportData.length > 0 && (
         <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-4">
           <div className="font-semibold text-slate-700 mb-4">Monthly GST Overview</div>
           <ResponsiveContainer width="100%" height={220}>
-            <BarChart data={reportData}>
+            <BarChart data={reportData.filter(r => !r._isTotal)}>
               <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f0" />
               <XAxis dataKey="Month" tick={{ fontSize: 10 }} />
               <YAxis tickFormatter={v => `₹${(v/1000).toFixed(0)}k`} tick={{ fontSize: 10 }} />
               <RechartsTooltip formatter={(v, name) => [formatCurrency(v), name]} />
               <Legend />
               <Bar dataKey="Output GST" fill="#6366f1" radius={[3,3,0,0]} />
-              <Bar dataKey="Input GST (POs)" fill="#f59e0b" radius={[3,3,0,0]} />
+              <Bar dataKey="Input GST (vendor invoices)" fill="#f59e0b" radius={[3,3,0,0]} />
               <Bar dataKey="Net GST Liability" fill="#ef4444" radius={[3,3,0,0]} />
             </BarChart>
           </ResponsiveContainer>
@@ -1589,7 +1390,7 @@ const Reports = ({
                       <tr key={idx} className={`hover:bg-slate-50 ${row._isTotal ? 'bg-slate-100 font-bold' : ''}`}>
                           {Object.keys(row).filter(k => !k.startsWith('_')).map(key => (
                               <td key={key} className={`p-3 whitespace-nowrap ${typeof row[key] === 'number' ? 'text-right' : ''}`}>
-                                 {typeof row[key] === 'number' ? formatCurrency(row[key]) : row[key]}
+                                 {typeof row[key] === 'number' ? (isCountColumn(key) ? row[key] : formatCurrency(row[key])) : row[key]}
                               </td>
                           ))}
                           {reportType === 'aging_report' && row._phone && (
