@@ -19,6 +19,23 @@ describe('reviewWarnings', () => {
     expect(w({ projectId: 'p9', projectName: 'Mehta Expo' }).text).toBe('Checked in at Mehta Expo that day');
     expect(w({ projectId: null, projectName: null })).toBeUndefined();
   });
+  it('W2 and W7 never print null when a site log has a project id but no name', () => {
+    const nameless = [seg({ projectId: 'p9', projectName: null })];
+    const att = { state: 'present', segments: nameless };
+    expect(reviewWarnings(claim(), base({ attendance: att })).find((x) => x.code === 'elsewhere').text).toBe('Checked in at another job that day');
+    expect(reviewWarnings(claim({ is_general: true, project_id: '' }), base({ project: null, attendance: att }))[0].text).toBe('Checked in at another job that day. Should this go to that job?');
+    const projectsById = new Map([['p9', { project_name: 'Mehta Expo' }]]);
+    expect(reviewWarnings(claim(), base({ attendance: att, projectsById })).find((x) => x.code === 'elsewhere').text).toBe('Checked in at Mehta Expo that day');
+    expect(reviewWarnings(claim({ is_general: true, project_id: '' }), base({ project: null, attendance: att, projectsById }))[0].text).toBe('Checked in at Mehta Expo that day. Should this go to that job?');
+  });
+  it('W2 names the other job in preference to an earlier HQ log', () => {
+    const att = { state: 'present', segments: [seg({ location: 'HQ', projectId: null, projectName: null }), seg({ projectId: 'p9', projectName: 'Mehta Expo' })] };
+    expect(reviewWarnings(claim(), base({ attendance: att })).find((x) => x.code === 'elsewhere').text).toBe('Checked in at Mehta Expo that day');
+  });
+  it('a claim with an empty project_id and is_general false is General Ops (W7)', () => {
+    const g = claim({ project_id: '', is_general: false });
+    expect(codes(g, base({ project: null }))).toEqual(['general-on-site']);
+  });
   it('W3 allows one travel day either side', () => {
     expect(codes(claim({ date: '2026-12-10' }), base())).toEqual([]);
     expect(codes(claim({ date: '2026-12-16' }), base())).toEqual([]);

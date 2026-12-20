@@ -31,6 +31,10 @@ describe('projectMoneySummary', () => {
     c({ category: 'Food', amount: 9999, is_general: true }),
     c({ category: 'Food', amount: 9999, project_id: 'p2' }),
   ];
+  it('ignores a claim with an empty project_id even when is_general is false', () => {
+    const s = projectMoneySummary({ ...project, id: '' }, [c({ project_id: '', is_general: false, category: 'Food', amount: 500, status: 'Approved' })]);
+    expect(s).toMatchObject({ approved: 0, pending: 0 });
+  });
   it('builds the billed-vs-claimed rows', () => {
     const s = projectMoneySummary(project, expenses);
     expect(s).toMatchObject({ approved: 6900, pending: 5850, isPackage: false, packagePct: null });

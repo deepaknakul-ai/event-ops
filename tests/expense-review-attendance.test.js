@@ -30,10 +30,30 @@ describe('attendanceFor', () => {
     expect(d14.state).toBe('present');
     expect(d14.segments[0]).toMatchObject({ in: '20:00', out: '02:00', location: 'Site', projectId: 'p1', projectName: 'Sharma Wedding' });
   });
-  it('an open log covers only its check-in day and says no check-out once that day is past', () => {
-    const idx = buildAttendanceIndex([log({ checkIn: iso(2026, 12, 10, 9, 10) })]);
+  it('an open log covers each day from check-in up to today and says no check-out once its check-in day is past', () => {
+    const idx = buildAttendanceIndex([log({ checkIn: iso(2026, 12, 10, 9, 10) })], { today });
     expect(attendanceFor(idx, 'e1', '2026-12-10', { today }).segments[0]).toMatchObject({ in: '09:10', out: null, noCheckout: true });
-    expect(attendanceFor(idx, 'e1', '2026-12-11', { today }).state).toBe('none');
+    expect(attendanceFor(idx, 'e1', '2026-12-11', { today }).state).toBe('present');
+  });
+  it('an open log from the 18th is present on 18, 19 and 20 when today is the 20th', () => {
+    const idx = buildAttendanceIndex([log({ checkIn: iso(2026, 12, 18, 20) })], { today: '2026-12-20' });
+    for (const d of ['2026-12-18', '2026-12-19', '2026-12-20']) expect(attendanceFor(idx, 'e1', d, { today: '2026-12-20' }).state).toBe('present');
+  });
+  it('an open log stops at the span cap even if today is later', () => {
+    const t = '2026-12-25';
+    const idx = buildAttendanceIndex([log({ checkIn: iso(2026, 12, 18, 20) })], { today: t });
+    for (const d of ['2026-12-18', '2026-12-19', '2026-12-20']) expect(attendanceFor(idx, 'e1', d, { today: t }).state).toBe('present');
+    expect(attendanceFor(idx, 'e1', '2026-12-21', { today: t }).state).not.toBe('present');
+  });
+  it('an open log checked in today covers only today', () => {
+    const idx = buildAttendanceIndex([log({ checkIn: iso(2026, 12, 20, 9) })], { today });
+    expect(attendanceFor(idx, 'e1', '2026-12-21', { today }).state).not.toBe('present');
+    expect(attendanceFor(idx, 'e1', '2026-12-19', { today }).state).not.toBe('present');
+  });
+  it('a check-out earlier than the check-in covers only the check-in day', () => {
+    const idx = buildAttendanceIndex([log({ checkIn: iso(2026, 12, 18, 20), checkOut: iso(2026, 12, 17, 8) })], { today });
+    expect(attendanceFor(idx, 'e1', '2026-12-18', { today }).state).toBe('present');
+    expect(attendanceFor(idx, 'e1', '2026-12-19', { today }).state).not.toBe('present');
   });
   it('an open log today is not "no check-out"', () => {
     const idx = buildAttendanceIndex([log({ checkIn: iso(2026, 12, 20, 9) })]);

@@ -38,7 +38,8 @@ const push = (map, key, item) => {
   if (list) list.push(item); else map.set(key, [item]);
 };
 
-export function buildAttendanceIndex(timeLogs) {
+export function buildAttendanceIndex(timeLogs, opts = {}) {
+  const today = (opts && opts.today) || localDateKey(new Date());
   const byEmpDay = new Map();
   const byDate = new Map();
   const checkInDays = new Map();
@@ -50,7 +51,11 @@ export function buildAttendanceIndex(timeLogs) {
     hasAny = true;
     const outKey = log.checkOut ? localDateKey(log.checkOut) : '';
     const closed = outKey && outKey >= inKey;
-    const lastKey = closed ? outKey : inKey;
+    // An open log covers every day from check-in up to today (capped at the span limit).
+    const capKey = addDaysKey(inKey, MAX_LOG_SPAN_DAYS - 1);
+    const openEnd = today < capKey ? today : capKey;
+    // A check-out before the check-in is bad data: cover the check-in day only.
+    const lastKey = closed ? outKey : (log.checkOut ? inKey : openEnd);
 
     if (!checkInDays.has(log.employeeId)) checkInDays.set(log.employeeId, new Set());
     checkInDays.get(log.employeeId).add(inKey);

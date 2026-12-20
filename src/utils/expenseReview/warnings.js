@@ -3,18 +3,22 @@ import { projectOccupancyWindow, fmtDate, formatCurrency } from '../helpers.js';
 import { isExpenseExcludedStatus } from '../expenseMaster.js';
 import { addDaysKey } from './attendance.js';
 import { costHeadOf } from './money.js';
+import { isGeneralClaim } from './grouping.js';
 
 export const TRAVEL_DAY_ALLOWANCE = 1;
 
-const elsewhereText = (segments, projectId) => {
+const jobName = (s, ctx) => s.projectName || ctx?.projectsById?.get(s.projectId)?.project_name || 'another job';
+
+const elsewhereText = (segments, projectId, ctx) => {
   const onSite = (s) => s.location === 'Site';
   // On the job, or a site log with no project (could have been this job): nothing to flag.
   if (segments.some((s) => onSite(s) && (!s.projectId || s.projectId === projectId))) return null;
-  const s = segments[0];
+  // Prefer a Site log at another job over HQ or Remote when the day has several logs.
+  const s = segments.find(onSite) || segments[0];
   if (!s) return null;
   if (s.location === 'HQ') return 'Checked in at HQ that day';
   if (s.location === 'Remote') return 'Worked remote that day';
-  return `Checked in at ${s.projectName || 'another job'} that day`;
+  return `Checked in at ${jobName(s, ctx)} that day`;
 };
 
 const findRepeat = (claim, expenses) => {
@@ -34,7 +38,8 @@ export const reviewWarnings = (claim, ctx) => {
   const { project, employeeId, attendance, expenses, canSeeMoney, money } = ctx;
   const out = [];
   const add = (code, text) => out.push({ code, text });
-  const forProject = !claim.is_general && !!project;
+  const general = isGeneralClaim(claim);
+  const forProject = !general && !!project;
   const state = attendance?.state;
   const checkable = state === 'none' || state === 'present';
   const segments = attendance?.segments || [];
@@ -42,7 +47,7 @@ export const reviewWarnings = (claim, ctx) => {
   if (checkable && state === 'none') add('no-checkin', 'No check-in that day');
 
   if (checkable && forProject && state === 'present') {
-    const text = elsewhereText(segments, project.id);
+    const text = elsewhereText(segments, project.id, ctx);
     if (text) add('elsewhere', text);
   }
 
@@ -65,9 +70,9 @@ export const reviewWarnings = (claim, ctx) => {
     else if (row && row.billed != null && row.over > 0) add('over-billed', `${row.label} over what was billed by ${formatCurrency(row.over)}`);
   }
 
-  if (checkable && claim.is_general) {
+  if (checkable && general) {
     const s = segments.find((x) => x.location === 'Site' && x.projectId);
-    if (s) add('general-on-site', `Checked in at ${s.projectName} that day. Should this go to that job?`);
+    if (s) add('general-on-site', `Checked in at ${jobName(s, ctx)} that day. Should this go to that job?`);
   }
 
   return out;

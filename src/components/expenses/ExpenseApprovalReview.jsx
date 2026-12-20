@@ -9,7 +9,7 @@ import { buildAttendanceIndex, attendanceFor, rosterFor, localDateKey } from '..
 import { projectMoneySummary } from '../../utils/expenseReview/money';
 import { reviewWarnings } from '../../utils/expenseReview/warnings';
 import { approvalBlockReason } from '../../utils/expenseReview/approvalChecks';
-import { GENERAL_KEY, resolveSubmitter, filterClaims, groupClaims, generalOpsBaseline } from '../../utils/expenseReview/grouping';
+import { GENERAL_KEY, isGeneralClaim as isGeneral, resolveSubmitter, filterClaims, groupClaims, generalOpsBaseline } from '../../utils/expenseReview/grouping';
 import ApprovalGroupHeader, { ApprovalDateLine } from './ApprovalGroupHeader';
 import ApprovalClaimRow from './ApprovalClaimRow';
 
@@ -23,7 +23,6 @@ const CLAIMS_PER_PAGE = 20; // None view, as today
 const GROUPS_PER_PAGE = 10; // grouped views page through groups
 const NO_WARNINGS = [];
 
-const isGeneral = (c) => !!c.is_general || !c.project_id;
 const num = (v) => Number(v) || 0;
 const projectTitle = (p, id) => (p ? (p.project_name || p.name || p.title || id) : 'Unknown project');
 
@@ -142,7 +141,7 @@ export default function ExpenseApprovalReview({
   const changeOwnedOnly = (on) => { writeFlag(ownedKey, on); setOwnedChoice({ key: ownedKey, on }); resetView(); };
   const changePage = (p) => { setPage(p); setTicked(new Set()); };
 
-  const index = useMemo(() => buildAttendanceIndex(timeLogs), [timeLogs]);
+  const index = useMemo(() => buildAttendanceIndex(timeLogs, { today }), [timeLogs, today]);
   const companyUsesAttendance = featureOn('hr_module') && index.hasAny;
   const projectsById = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
   const employeesById = useMemo(() => new Map(employees.map((e) => [String(e.id), e])), [employees]);
@@ -207,10 +206,11 @@ export default function ExpenseApprovalReview({
         expenses: candidatesOf(c),
         canSeeMoney: !!info?.canSeeMoney,
         money: info?.money || null,
+        projectsById,
       }));
     });
     return m;
-  }, [expenses, tabClaims, submitterOf, projectInfo, attendanceById]);
+  }, [expenses, tabClaims, submitterOf, projectInfo, attendanceById, projectsById]);
 
   const blockById = useMemo(() => new Map(tabClaims.map((c) => [c.id,
     approvalBlockReason(c, { lockedFYs, currentEmpId, orgSettings, partnership })])),

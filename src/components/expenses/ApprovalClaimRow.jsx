@@ -2,9 +2,8 @@ import React, { memo } from 'react';
 import { CheckCircle, AlertCircle, X, FileText, Image as ImageIcon } from 'lucide-react';
 import { formatCurrency, fmtDate } from '../../utils/helpers';
 
-// Partner-rule blocks (spec §6.3) disable Approve on the line. Other block
-// reasons (closed year, own claim) are reported by the approve handler itself.
-const PARTNER_CODES = new Set(['partner-pending', 'partner-rejected', 'partner-not-sent']);
+// Any approval block (closed year, partner rule, own claim) shows its text on the
+// line and disables Approve with that text as the tooltip.
 
 const placeText = (s) => {
   if (s.location === 'HQ') return 'HQ';
@@ -84,7 +83,7 @@ function ApprovalClaimRow({
   ticked, onToggle, onApprove, onClarify, onReject,
 }) {
   const showTick = tab === 'Pending';
-  const partnerBlock = block && PARTNER_CODES.has(block.code) ? block : null;
+  const partnerBlock = block || null;
   const note = claim.remarks || claim.notes || '';
   const approveProps = {
     onClick: () => onApprove(claim.id),

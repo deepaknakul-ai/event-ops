@@ -15,6 +15,12 @@ describe('approvalBlockReason', () => {
     expect(approvalBlockReason(claim({ amount: 20000, partner_approval_status: 'approved' }), ctx)).toBeNull();
     expect(approvalBlockReason(claim({ amount: 20000 }), { ...ctx, orgSettings: { firm_type: 'proprietorship' } })).toBeNull();
   });
+  it('does not block below the threshold, or when pending, rejected or missing status', () => {
+    for (const status of ['pending', 'rejected', undefined]) {
+      expect(approvalBlockReason(claim({ amount: 500, partner_approval_status: status }), ctx)).toBeNull();
+    }
+    expect(approvalBlockReason(claim({ amount: 10000, partner_approval_status: 'pending' }), ctx)).toBeNull();
+  });
   it('blocks your own claim in a partnership firm', () => expect(approvalBlockReason(claim({ employee_id: 'me' }), ctx).code).toBe('own-claim'));
 });
 

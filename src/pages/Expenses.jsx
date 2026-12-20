@@ -250,7 +250,12 @@ const Expenses = ({ expenses, projects, user, role, db, appId, advances = [], pa
     // FY is already locked.
     const exp = expenses.find(e => e.id === id);
     const block = exp && approvalBlockReason(exp, { lockedFYs, currentEmpId, orgSettings, partnership });
-    if (block) return notify(block.text, 'error');
+    if (block) {
+      // A closed year gets the full how-to-fix message (undo the close or unlock the year).
+      if (block.code === 'fy-locked') assertFYNotLocked(exp.date, lockedFYs);
+      else notify(block.text, 'error');
+      return;
+    }
     if (!await confirmDialog("Approve this expense?")) return;
     await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'expenses', id), { status: 'Approved', approved_by: currentEmpId || user?.uid || '', approved_at: new Date().toISOString() });
     logAction('expenses', 'approve', id, {}, 'Expense Approved');

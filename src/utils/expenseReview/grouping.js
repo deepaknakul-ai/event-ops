@@ -5,7 +5,9 @@ import { localDateKey } from './attendance.js';
 
 export const GENERAL_KEY = '__general__';
 
-const isGeneral = (c) => !!c.is_general || !c.project_id;
+// The one definition of a General Ops claim: flagged general, or no project at all.
+export const isGeneralClaim = (claim) => claim?.is_general === true || !claim?.project_id;
+const isGeneral = isGeneralClaim;
 const num = (v) => Number(v) || 0;
 const dateOf = (c) => localDateKey(c.date);
 

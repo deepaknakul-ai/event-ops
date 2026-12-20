@@ -1,5 +1,6 @@
 import { sumLogisticsRecord } from '../helpers';
 import { isExpenseExcludedStatus } from '../expenseMaster';
+import { isGeneralClaim } from './grouping';
 
 export const COST_HEADS = [
   { key: 'travel', label: 'Travel & transport', logistics: ['travel', 'transport'], categories: ['Travel', 'Fuel', 'Local Transport'] },
@@ -31,7 +32,7 @@ export const billedByHead = (project) => {
 
 export const projectMoneySummary = (project, expenses) => {
   const claims = (expenses || []).filter((e) =>
-    e.project_id === project.id && !e.is_general && !isExpenseExcludedStatus(e.status));
+    e.project_id === project.id && !isGeneralClaim(e) && !isExpenseExcludedStatus(e.status));
   const zero = () => ({ approved: 0, pending: 0 });
   const by = { travel: zero(), food: zero(), lodging: zero(), labour: zero(), other: zero() };
   let approved = 0, pending = 0;
