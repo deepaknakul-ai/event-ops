@@ -12,6 +12,9 @@ import { partyBalanceSplit } from '../src/utils/partyBalance.js';
 //   3. Unbilled work is shown as due from the party, but it becomes INCOME only
 //      when its invoice is raised (the owner chose this on 20 Dec 2026). So a
 //      year's profit never changes because old work was invoiced later.
+//   4. Purchase orders follow the same rule: a PO the vendor has not invoiced
+//      is owed to the vendor and carried forward, but it becomes a COST (and
+//      its input GST a credit) only when the vendor's invoice is entered.
 // These tests hold both books engines to that rule.
 const item = (amount) => ({ id: `i${amount}`, amount, gst_rate: 18, gst_amount: amount * 0.18, total: amount * 1.18 });
 const clients = [{ id: 'c1', name: 'Acme' }];
@@ -194,6 +197,86 @@ describe.each([['client engine', clientSnap], ['server copy', ported.buildAccoun
     it('all years together count each sale once', () => {
       expect(build({ ...data, fyFilter: 'all' }).profitAndLoss.netProfit).toBe(100000);
       expect(build({ ...invoicedLater, fyFilter: 'all' }).profitAndLoss.netProfit).toBe(150000);
+    });
+  });
+
+  describe('4. a purchase order is owed to the vendor, but is a cost only when the vendor invoices', () => {
+    const PENDING = 'Purchase Orders Not Yet Invoiced';
+    const po = (extra = {}) => ({ id: 'po1', po_no: 'PO-1', vendor_id: 'v1', vendor_name: 'VendorCo', status: 'Approved', date: '2026-03-28', subtotal: 30000, gst_amount: 5400, amount: 35400, ...extra });
+    const pi = (extra = {}) => ({ id: 'pi1', pi_no: 'PI-1', invoice_date: '2026-06-08', vendor_id: 'v1', vendor_name: 'VendorCo', amount: 30000, gst_amount: 5400, status: 'Verified', linked_po_id: 'po1', ...extra });
+    const inputGst = (s) => ['Input GST Credit', 'Input CGST', 'Input SGST', 'Input IGST'].reduce((t, a) => t + bal(s, a), 0);
+    // Last year: a show invoiced at 1,00,000, with a PO of 30,000 + 5,400 GST the vendor has not invoiced.
+    const data = {
+      clients,
+      projects: [delivered('p1', 100000, { end_date: '2026-03-20', invoice_status: 'Invoiced', invoice_no: 'INV-a', tax_invoice_id: 'a', purchase_orders: [po()] })],
+      taxInvoices: [invoice('a', 'p1', 100000, '2026-03-25')],
+    };
+    const billed = { ...data, purchaseInvoices: [pi()] };
+
+    it('the PO is owed to the vendor at once', () => {
+      const s = build({ ...data, fyFilter: '2025-26' });
+      expect(bal(s, 'Party: VendorCo')).toBe(-35400);
+      expect(s.balanceSheet.liabilities.accountsPayable).toBe(35400);
+    });
+
+    it('but it is not a cost yet, and no input GST is taken on it', () => {
+      const s = build({ ...data, fyFilter: '2025-26' });
+      expect(bal(s, 'Purchase Expense')).toBe(0);
+      expect(inputGst(s)).toBe(0);
+      expect(s.profitAndLoss.netProfit).toBe(100000);
+      expect(bal(s, PENDING)).toBe(35400);
+      expect(s.balanceSheet.assets.unbilledPurchases).toBe(35400);
+      expect(Math.abs(s.balanceSheet.unclassifiedDifference)).toBeLessThan(0.01);
+      expect(s.trialBalance.isBalanced).toBe(true);
+    });
+
+    it('what we owe is carried over into the next year, still not a cost', () => {
+      const s = build({ ...data, fyFilter: '2026-27' });
+      expect(bal(s, 'Party: VendorCo')).toBe(-35400);
+      expect(bal(s, PENDING)).toBe(35400);
+      expect(bal(s, 'Purchase Expense')).toBe(0);
+      expect(partyBalanceSplit(s.ledger.find((r) => r.account === 'Party: VendorCo'), s.unbilledByParty)).toEqual({ balance: -35400, billed: 0, unbilled: -35400 });
+    });
+
+    it('when the vendor invoices, the cost and its input GST fall in the year of that invoice', () => {
+      const s = build({ ...billed, fyFilter: '2026-27' });
+      expect(bal(s, 'Purchase Expense')).toBe(30000);
+      expect(inputGst(s)).toBe(5400);
+      expect(bal(s, 'Party: VendorCo')).toBe(-35400); // owed once
+      expect(bal(s, PENDING)).toBe(0);
+      expect(s.profitAndLoss.netProfit).toBe(-30000);
+    });
+
+    it('a closed year\'s profit does not change when the vendor invoices later', () => {
+      const closed = { fiscalYearClosings: [closing(100000)], manualJournalEntries: [voucher(100000)] };
+      expect(build({ ...data, ...closed, fyFilter: '2025-26' }).profitAndLoss.netProfit).toBe(100000);
+      expect(build({ ...billed, ...closed, fyFilter: '2025-26' }).profitAndLoss.netProfit).toBe(100000);
+      const next = build({ ...billed, ...closed, fyFilter: '2026-27' });
+      expect(next.balanceSheet.equity.retainedEarnings).toBe(100000);
+      expect(Math.abs(next.balanceSheet.unclassifiedDifference)).toBeLessThan(0.01);
+    });
+
+    it('a vendor invoice accepted on the PO itself is an invoice: it is a cost at once', () => {
+      const accepted = po({ vendor_invoice: { invoice_no: 'VI-9', status: 'Accepted', base_amount: 30000, gst_amount: 5400, total_amount: 35400, invoice_date: '2026-03-29' } });
+      const s = build({ ...data, projects: [{ ...data.projects[0], purchase_orders: [accepted] }], fyFilter: '2025-26' });
+      expect(bal(s, 'Purchase Expense')).toBe(30000);
+      expect(inputGst(s)).toBe(5400);
+      expect(bal(s, PENDING)).toBe(0);
+    });
+
+    it('income and cost follow the same rule: unbilled work and its un-invoiced PO both stay out of profit', () => {
+      const d = { clients, projects: [delivered('p9', 100000, { purchase_orders: [po()] })] };
+      const s = build({ ...d, fyFilter: '2025-26' });
+      expect(s.profitAndLoss.netProfit).toBe(0);
+      expect(bal(s, 'Party: Acme')).toBe(100000);
+      expect(bal(s, 'Party: VendorCo')).toBe(-35400);
+    });
+
+    it('all years together count the vendor invoice once', () => {
+      const s = build({ ...billed, fyFilter: 'all' });
+      expect(bal(s, 'Purchase Expense')).toBe(30000);
+      expect(bal(s, 'Party: VendorCo')).toBe(-35400);
+      expect(bal(s, PENDING)).toBe(0);
     });
   });
 });

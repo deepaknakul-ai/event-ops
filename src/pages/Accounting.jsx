@@ -365,10 +365,14 @@ const Accounting = ({
     ? snapshot.ledger.find((row) => row.account === selectedLedger)
     : snapshot.ledger[0];
 
+  const isPoEstimate = (row) => row.costSource === 'po_package' || row.costSource === 'po_itemised';
   const totals = {
     sales: snapshot.salesBook.reduce((sum, row) => sum + row.total, 0),
     nonInvoicedSales: (snapshot.nonInvoicedSalesBook || []).reduce((sum, row) => sum + row.total, 0),
-    purchase: snapshot.purchaseBook.reduce((sum, row) => sum + row.total, 0),
+    // Vendor invoices only. A purchase order the vendor has not invoiced is owed
+    // to the vendor but is not a cost yet (the owner's rule), so it is counted apart.
+    purchase: snapshot.purchaseBook.filter((row) => !isPoEstimate(row)).reduce((sum, row) => sum + row.total, 0),
+    purchaseNotInvoiced: snapshot.purchaseBook.filter(isPoEstimate).reduce((sum, row) => sum + row.total, 0),
     journal: snapshot.journal.reduce((sum, row) => sum + row.amount, 0),
   };
 
@@ -3001,9 +3005,9 @@ const Accounting = ({
               <p className="mt-1 text-xs text-green-600">Unbilled work {formatCurrency(totals.nonInvoicedSales)} is due from clients but is not income until it is invoiced</p>
             </div>
             <div className="rounded-xl border border-orange-200 bg-gradient-to-br from-orange-50 to-white p-4">
-              <p className="text-xs font-semibold uppercase text-orange-600">Total Spending</p>
+              <p className="text-xs font-semibold uppercase text-orange-600">Total Spending (vendor invoices)</p>
               <p className="mt-1 text-2xl font-bold text-orange-800">{formatCurrency(totals.purchase)}</p>
-              <p className="mt-1 text-xs text-orange-600">Purchases + Outsourcing</p>
+              <p className="mt-1 text-xs text-orange-600">Purchase orders {formatCurrency(totals.purchaseNotInvoiced)} are owed to vendors but are not a cost until the vendor invoices</p>
             </div>
             <div className={`rounded-xl border p-4 ${snapshot.profitAndLoss.netProfit >= 0 ? 'border-blue-200 bg-gradient-to-br from-blue-50 to-white' : 'border-red-200 bg-gradient-to-br from-red-50 to-white'}`}>
               <p className={`text-xs font-semibold uppercase ${snapshot.profitAndLoss.netProfit >= 0 ? 'text-blue-600' : 'text-red-600'}`}>
@@ -4033,6 +4037,8 @@ const Accounting = ({
                             sales_invoice: 'Sale',
                             non_invoiced_sales: 'Unbilled work',
                             purchase_invoice: 'Purchase',
+                            po_itemised: 'PO (not yet invoiced)',
+                            po_package: 'PO (not yet invoiced)',
                             receipt: 'Payment Recd',
                             vendor_payment: 'Payment Made',
                             expense: 'Expense',
@@ -5062,6 +5068,7 @@ const Accounting = ({
                 ['Money Owed by Clients', bsA.accountsReceivable, true],
                 ['Advances to Staff', bsA.employeeAdvances, true],
                 ['GST Refund Due', bsA.inputGstCredit, true],
+                ['Purchase Orders Not Yet Invoiced', bsA.unbilledPurchases],
                 ['TDS Receivable', bsA.tdsReceivable],
                 ['Prepaid Expenses', bsA.prepaid],
                 ['Fixed Assets', bsA.fixedAssets],

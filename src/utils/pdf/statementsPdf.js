@@ -60,6 +60,7 @@ export function generateBalanceSheetPdf(bs = {}, meta = {}) {
     ['Accounts Receivable', num(a.accountsReceivable)],
     ['Employee Advances', num(a.employeeAdvances)],
     ['Input GST Credit', num(a.inputGstCredit)],
+    ...opt('Purchase Orders Not Yet Invoiced', a.unbilledPurchases),
     ...opt('TDS Receivable', a.tdsReceivable),
     ...opt('Prepaid Expenses', a.prepaid),
     ...opt('Fixed Assets', a.fixedAssets),

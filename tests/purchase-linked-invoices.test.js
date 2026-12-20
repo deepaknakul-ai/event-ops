@@ -24,11 +24,15 @@ describe.each([['client engine', clientSnap], ['server copy', ported.buildAccoun
   const bal = (snap, account) => { const row = snap.ledger.find((r) => r.account === account); return row ? row.balance : 0; };
   const inputGst = (snap) => ['Input GST Credit', 'Input CGST', 'Input SGST', 'Input IGST'].reduce((s, a) => s + bal(snap, a), 0);
 
-  it('uses the purchase order as the cost while no vendor invoice has arrived', () => {
+  // The owner's rule (20 Dec 2026): a purchase order is owed to the vendor at
+  // once, but it is a cost only when the vendor's invoice is entered.
+  it('shows the purchase order as owed, not yet as a cost, while no vendor invoice has arrived', () => {
     const s = books({ projects: [project()] });
     expect(s.purchaseBook).toHaveLength(1);
-    expect(bal(s, 'Purchase Expense')).toBe(300000);
     expect(bal(s, 'Party: VendorCo')).toBe(-354000);
+    expect(bal(s, 'Purchase Expense')).toBe(0);
+    expect(inputGst(s)).toBe(0);
+    expect(bal(s, 'Purchase Orders Not Yet Invoiced')).toBe(354000);
   });
 
   it('replaces the purchase order with the vendor invoice once it is linked', () => {
@@ -90,7 +94,9 @@ describe.each([['client engine', clientSnap], ['server copy', ported.buildAccoun
     const s = books({ projects: [project()], purchaseInvoices: [pi('a', 280000, 50400, { status: 'Rejected' })] });
     expect(s.purchaseBook).toHaveLength(1);
     expect(s.purchaseBook[0].invoiceNo).toBe('PO-001');
-    expect(bal(s, 'Purchase Expense')).toBe(300000);
+    expect(bal(s, 'Party: VendorCo')).toBe(-354000);
+    expect(bal(s, 'Purchase Expense')).toBe(0); // owed again, but not a cost without an invoice
+    expect(bal(s, 'Purchase Orders Not Yet Invoiced')).toBe(354000);
   });
 
   it('puts the GST of a linked invoice under CGST and SGST when the supply is within the state', () => {

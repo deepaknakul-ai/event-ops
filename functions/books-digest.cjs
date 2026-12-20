@@ -275,6 +275,8 @@ const guessAccountType = (accountName, coaByName) => {
 
   // Unbilled work is owed by the client but is not income until invoiced.
   if (/^unbilled work/i.test(accountName)) return 'Liability';
+  // A purchase order not yet invoiced by the vendor is owed, but not a cost yet.
+  if (/^purchase orders not yet invoiced/i.test(accountName)) return 'Asset';
   if (accountName.includes('Revenue')) return 'Income';
   if (accountName.includes('Expense') || accountName.includes('Purchase')) return 'Expense';
   if (accountName.includes('GST Payable')) return 'Liability';
@@ -808,6 +810,32 @@ const buildAccountingSnapshot = ({
     // M-5: accountId only applies when the leg IS the party (Credit mode).
     const settlementAccountId = normalizeMode(row.mode) === 'Credit' ? partyAccountId : null;
 
+    // A purchase order the vendor has not invoiced (the owner's rule, the same
+    // as for unbilled sales): it is OWED to the vendor, so it sits in the
+    // vendor's account and is carried forward, but it is a COST, and its input
+    // GST a credit, only when the vendor's invoice is entered, in the year of
+    // that invoice. Until then the other side is a "not yet invoiced" asset
+    // account. A year's profit can then never change because a vendor billed
+    // later, and no input GST is taken without a vendor invoice.
+    if (row.costSource === 'po_package' || row.costSource === 'po_itemised') {
+      pushDoubleEntry(
+        journal,
+        {
+          date: row.date,
+          fy: row.fy,
+          source: row.costSource,
+          refNo: row.invoiceNo,
+          remarks: row.remarks,
+          entityId: row.vendorId,
+          entityName: row.vendorName,
+          projectId: row.projectId || '',
+          projectName: row.projectName || '',
+        },
+        [{ debitAccount: 'Purchase Orders Not Yet Invoiced', creditAccount: partyAccount, creditAccountId: partyAccountId, amount: row.total }]
+      );
+      return;
+    }
+
     pushDoubleEntry(
       journal,
       {
@@ -1271,6 +1299,7 @@ const buildAccountingSnapshot = ({
     if (/accumulated\s+depreciation/i.test(name)) return A('accumulatedDepreciation', bal); // contra → negative
     if (/loan|borrow|overdraft/i.test(name)) return L('loans', -bal);
     if (/^unbilled work/i.test(name)) return L('unbilledWork', -bal);
+    if (/^purchase orders not yet invoiced/i.test(name)) return A('unbilledPurchases', bal);
     const type = guessAccountType(name, coaByName);
     if (type === 'Income' || type === 'Expense') return { bucket: 'pl', line: 'pl', value: bal };
     // Fixed assets / prepaid rescue — these names guess-fall to Equity when no
@@ -1299,7 +1328,7 @@ const buildAccountingSnapshot = ({
   };
 
   const bs = {
-    assets: { cashAndBank: 0, accountsReceivable: 0, employeeAdvances: 0, inputGstCredit: 0, tdsReceivable: 0, prepaid: 0, fixedAssets: 0, accumulatedDepreciation: 0, suspense: 0, otherAssets: 0 },
+    assets: { cashAndBank: 0, accountsReceivable: 0, employeeAdvances: 0, inputGstCredit: 0, unbilledPurchases: 0, tdsReceivable: 0, prepaid: 0, fixedAssets: 0, accumulatedDepreciation: 0, suspense: 0, otherAssets: 0 },
     liabilities: { accountsPayable: 0, employeePayable: 0, gstPayableGross: 0, tdsPayable: 0, loans: 0, unbilledWork: 0, outstandingExpenses: 0, suspense: 0, otherLiabilities: 0 },
     equity: { capital: 0, drawings: 0, openingBalanceEquity: 0, plClosing: 0, retainedEarnings: 0, otherEquity: 0 },
   };

@@ -4,7 +4,7 @@ Date: 19 December 2026. Code checked: branch `feature/saas-platform` at commit `
 
 ## What has been fixed since (as of 20 December 2026)
 
-The findings below describe the code as it was at commit `bc2755f`. Since then the serious findings were fixed in these commits, all live on the three sites. The numbers are the serious-finding numbers used in this report.
+The findings below describe the code as it was at commit `bc2755f`. Since then the serious findings were fixed in these commits. All but the last row were live on the three sites when this note was written. The numbers are the serious-finding numbers used in this report.
 
 | Commit | What it fixed | Serious findings |
 |---|---|---|
@@ -15,15 +15,21 @@ The findings below describe the code as it was at commit `bc2755f`. Since then t
 | `db59784` | Screens that did not work | 20, 27 (and 3 checked in a browser) |
 | `c6e80e9` | Entries saved twice | 26, 35, 39, 40 |
 | `3c7ae95` | Issued and cancelled invoices, proforma, chat TDS | 6, 7, 8, 9, 25, 33 |
+| `aa7725c` and the commit after it | The owner's rules below; year close locks the year; one set of check-out rules | 1, 12, 22, 29, 36; the input GST part of 16 and 30 |
+
+**The owner's rules (decided 20 December 2026).** Clients take long credit, so:
+
+1. An invoice is counted in the financial year in which it is raised (its invoice date). The same goes for a vendor's invoice.
+2. A party's account always shows what is billed and what is still unbilled, and the whole balance is carried forward to the next year.
+3. Unbilled work is due from the client, but it is income only when its invoice is raised.
+4. A purchase order the vendor has not invoiced is owed to the vendor, but it is a cost, and its input GST a credit, only when the vendor's invoice is entered.
+
+Rules 3 and 4 are how findings 1, 12 and 29 were settled: a year's profit can no longer change because old work was invoiced, or billed by a vendor, in a later year. Rule 4 also means no input GST is taken on a purchase order without a vendor invoice.
 
 Still open among the serious findings:
 
-- **1 and 29**: a closed year's figures still change when its unbilled work is invoiced in a later year.
-- **30, and the rest of 16**: the books still take input GST on a purchase order that has no vendor invoice, and the GST views on the Reports page still differ from the GST tab.
-- **36**: the maximum-shift and late-checkout checks still run only on the Dashboard.
-- **10**: cancelling an invoice in a closed year is now refused, but there is still no credit-note route for it.
-- **12**: linking a vendor invoice still moves the cost to the invoice's date.
-- **22**: staff who are not finance users are stopped from a closed year only if the year is also locked in Admin Tools.
+- **30, and the rest of 16**: the GST views on the Reports page still differ from the GST tab in Accounting, and still count purchase-order GST.
+- **10** is closed: cancelling an invoice of a closed year is refused, and the message says to raise a credit note in the current year.
 
 The fixes stop these problems from happening again. They do not repair records already saved wrongly (for example prices already wiped, payments already saved twice, or an invoice already edited to the wrong amount). The medium and minor findings have not been worked through.
 
