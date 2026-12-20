@@ -273,6 +273,8 @@ const guessAccountType = (accountName, coaByName) => {
   if (accountName.startsWith('Accounts Payable:')) return 'Liability';
   if (accountName.startsWith('Expense:')) return 'Expense';
 
+  // Unbilled work is owed by the client but is not income until invoiced.
+  if (/^unbilled work/i.test(accountName)) return 'Liability';
   if (accountName.includes('Revenue')) return 'Income';
   if (accountName.includes('Expense') || accountName.includes('Purchase')) return 'Expense';
   if (accountName.includes('GST Payable')) return 'Liability';
@@ -707,6 +709,23 @@ const buildAccountingSnapshot = ({
     })
     .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
 
+  // ── The unbilled part of each party's balance ──────────────────────────────
+  // A party account holds what is billed AND what is not yet billed: work
+  // delivered to a client but not invoiced (Dr), and a purchase order the vendor
+  // has not invoiced (Cr). This is that unbilled part, keyed like the ledger rows
+  // (party_<id>, else the account name), Dr positive. In a single-year view the
+  // earlier years' unbilled amounts are added below, with the balance they are
+  // brought forward in.
+  const unbilledByParty = {};
+  const addUnbilled = (name, id, amount) => {
+    const key = getPartyAccountId(id) || getPartyAccount(name, id);
+    unbilledByParty[key] = round2((unbilledByParty[key] || 0) + amount);
+  };
+  nonInvoicedSalesBook.forEach((row) => addUnbilled(row.clientName, row.clientId, row.taxable));
+  outsourcingFromProjects
+    .filter((row) => row.costSource === 'po_package' || row.costSource === 'po_itemised')
+    .forEach((row) => addUnbilled(row.vendorName, row.vendorId, -row.total));
+
   const journal = [];
 
   // INVOICED SALES: From Tax Invoices
@@ -766,13 +785,16 @@ const buildAccountingSnapshot = ({
         projectName: row.projectName || '',
       },
       [
-        // Unbilled accrual: NO Output GST leg — the GST liability arises only when the
-        // tax invoice is raised (time of supply). Accruing it here overstated the
-        // balance-sheet Output GST Payable. Receivable = taxable (ex-GST) until invoiced.
+        // Unbilled work (the owner's rule): it is DUE from the client, so it sits
+        // in the party's account and is carried forward, but it is INCOME only when
+        // its invoice is raised, in the year of that invoice. So the other side is
+        // a "not yet invoiced" balance-sheet account, not a revenue account: a
+        // year's profit can then never change because old work was invoiced later.
+        // No Output GST leg either: GST arises when the tax invoice is raised.
         {
           debitAccount: partyAccount,
           debitAccountId: partyAccountId,
-          creditAccount: 'Non-Invoiced Sales Revenue',
+          creditAccount: 'Unbilled Work (Not Yet Invoiced)',
           amount: row.taxable,
         },
       ]
@@ -1001,6 +1023,9 @@ const buildAccountingSnapshot = ({
       fyFilter: 'all', _before: fyFilter,
     });
     const date = fiscalYearStartDate(fyFilter);
+    Object.entries(earlier.unbilledByParty || {}).forEach(([key, amount]) => {
+      unbilledByParty[key] = round2((unbilledByParty[key] || 0) + amount);
+    });
     const meta = { date, fy: getFYFromDate(date), source: 'opening_balance', refNo: 'B/F', remarks: 'Brought forward from earlier years' };
     earlier.carryForward.forEach((row) => {
       const amount = round2(Math.abs(row.balance));
@@ -1245,6 +1270,7 @@ const buildAccountingSnapshot = ({
     if (/^tds\s+payable$/i.test(name)) return L('tdsPayable', -bal);
     if (/accumulated\s+depreciation/i.test(name)) return A('accumulatedDepreciation', bal); // contra → negative
     if (/loan|borrow|overdraft/i.test(name)) return L('loans', -bal);
+    if (/^unbilled work/i.test(name)) return L('unbilledWork', -bal);
     const type = guessAccountType(name, coaByName);
     if (type === 'Income' || type === 'Expense') return { bucket: 'pl', line: 'pl', value: bal };
     // Fixed assets / prepaid rescue — these names guess-fall to Equity when no
@@ -1274,7 +1300,7 @@ const buildAccountingSnapshot = ({
 
   const bs = {
     assets: { cashAndBank: 0, accountsReceivable: 0, employeeAdvances: 0, inputGstCredit: 0, tdsReceivable: 0, prepaid: 0, fixedAssets: 0, accumulatedDepreciation: 0, suspense: 0, otherAssets: 0 },
-    liabilities: { accountsPayable: 0, employeePayable: 0, gstPayableGross: 0, tdsPayable: 0, loans: 0, outstandingExpenses: 0, suspense: 0, otherLiabilities: 0 },
+    liabilities: { accountsPayable: 0, employeePayable: 0, gstPayableGross: 0, tdsPayable: 0, loans: 0, unbilledWork: 0, outstandingExpenses: 0, suspense: 0, otherLiabilities: 0 },
     equity: { capital: 0, drawings: 0, openingBalanceEquity: 0, plClosing: 0, retainedEarnings: 0, otherEquity: 0 },
   };
   let plRowsNet = 0; // income − expenses from the ACTUAL signed P&L balances
@@ -1334,6 +1360,8 @@ const buildAccountingSnapshot = ({
     salesBook,  // INVOICED SALES (from tax_invoices)
     nonInvoicedSalesBook,  // NON-INVOICED SALES (from completed projects)
     purchaseBook,
+    // The unbilled part of each party's balance (see partyBalance.js).
+    unbilledByParty,
     journal,
     ledger,
     // Diagnostic only: P&L rows clamped OUT of profitAndLoss by their abnormal sign.

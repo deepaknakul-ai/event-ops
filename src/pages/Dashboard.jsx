@@ -1,5 +1,6 @@
 // c:\APP\temp\rental-ops\src\pages\Dashboard.jsx
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import { decideCheckout } from '../utils/checkoutRules';
 import { useNavigate } from 'react-router-dom';
 import { 
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer, Legend
@@ -7,7 +8,7 @@ import {
 import { AlertTriangle, AlertCircle, Briefcase, ChevronRight, Truck, CalendarDays, TrendingUp, Clock, FileText, DollarSign, MapPin, Shield } from 'lucide-react';
 import { doc, getDoc, addDoc, updateDoc, collection } from 'firebase/firestore';
 import { STATUS_COLORS, LOCATION_TYPES } from '../utils/constants';
-import { formatCurrency, getProjectGrandTotal, getProjectNetTotal, getProjectGST, getLogHours, getDistance, fmtDate, getFinancialYear, getFYFromDate } from '../utils/helpers';
+import { formatCurrency, getProjectGrandTotal, getProjectNetTotal, getProjectGST, getDistance, fmtDate, getFinancialYear, getFYFromDate } from '../utils/helpers';
 import { can } from '../utils/permissions';
 
 const DEFAULT_STATUS_BG = {
@@ -177,28 +178,17 @@ const Dashboard = ({ projects, expenses, role, clients, onProjectClick, employee
         addToast?.('GPS unavailable — check-out recorded without location.', 'warning');
       }
       const now = new Date().toISOString();
-      const hrs = getLogHours({ ...activeShift, checkOut: now });
-      const maxHrs = hqSettings.maxShiftHours || 0;
-      const suspiciousHour = hqSettings.suspiciousCheckoutHour ?? 22;
-      const checkoutHour = new Date(now).getHours();
-      const isOverMax = maxHrs > 0 && hrs > maxHrs;
-      const isNightCheckout = checkoutHour >= suspiciousHour;
+      // One set of checkout rules for every screen (utils/checkoutRules.js).
+      const { action, message, flags, hours: hrs } = decideCheckout({ shift: activeShift, now, settings: hqSettings });
 
       // Hard block: admin must force-close instead
-      if (isOverMax && hqSettings.enforceMaxShift) {
+      if (action === 'block') {
         setGpsLoading(false);
-        return addToast?.(`Checkout blocked — shift exceeds ${maxHrs}h limit. Contact your administrator to close this shift.`, 'error');
+        return addToast?.(message, 'error');
       }
 
-      const flags = {
-        lateCheckout: isOverMax,
-        lateCheckoutHours: isOverMax ? Math.round(hrs * 10) / 10 : null,
-        suspiciousNightCheckout: isNightCheckout,
-        checkoutHour,
-      };
-
       // Soft block: require reason
-      if ((isOverMax && hqSettings.requireLateReason) || isNightCheckout) {
+      if (action === 'reason') {
         setGpsLoading(false);
         setPendingCheckoutPayload({ now, gps, flags, hrs });
         setLateCheckoutReason('');

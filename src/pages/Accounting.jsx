@@ -62,7 +62,8 @@ import AiInsightsPanel from '../components/accounting/AiInsightsPanel';
 import { enqueueDraft, flushQueue, queueSize } from '../utils/offlineDraftQueue';
 import { exportReport as exportReportImpl, exportGstToExcel as exportGstToExcelImpl, exportGstrJson as exportGstrJsonImpl, exportAiEntries as exportAiEntriesImpl } from '../utils/accountingExports';
 import { getGstPeriodOptions, inGstPeriod, gstReturnPeriod, gstPeriodLabel } from '../utils/gstPeriod';
-import { closeBlocker, planUndoClose, reversalBlocker, reversalLines } from '../utils/fyClose';
+import { partyBalanceSplit } from '../utils/partyBalance';
+import { closeBlocker, planUndoClose, reversalBlocker, reversalLines, lockOnClose, lockOnUndo, closedButUnlocked } from '../utils/fyClose';
 
 const TABS = [
   // ── Money Overview (layman-friendly first) ──
@@ -134,6 +135,8 @@ const Accounting = ({
   logAction,
   addToast,
   lockedFYs = [],
+  // The owner's own lock list as saved (lockedFYs above also counts closed years).
+  adminLockedFYs = [],
   orgSettings = null,
   partnership = null,
   pendingActions = [],
@@ -2594,6 +2597,17 @@ const Accounting = ({
         }
       }
 
+      // Closing also LOCKS the year, so that every staff member (not only finance
+      // users), the database rules and the nightly jobs treat it as shut. Only the
+      // owner may change the lock list; a close by anyone else is listed on this
+      // tab for the owner to lock.
+      const orgRef = doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'organization');
+      if (role === 'admin') {
+        const orgSnap = await getDoc(orgRef);
+        const lock = lockOnClose(orgSnap.exists() ? orgSnap.data() : null, [fyFilter]);
+        if (lock.added.length) batch.set(orgRef, { locked_fys: lock.locked_fys, fys_locked_by_close: lock.fys_locked_by_close }, { merge: true });
+      }
+
       const closeRef = doc(db, 'artifacts', appId, 'public', 'data', 'fiscal_year_closings', fyFilter);
       batch.set(closeRef, {
         fy: fyFilter,
@@ -2674,7 +2688,9 @@ const Accounting = ({
 
       await batch.commit();
       logAction('fiscal_year_closings', 'close', fyFilter, { fy: fyFilter, next_fy: nextFy }, `Closed FY ${fyFilter}`);
-      addToast(`FY ${fyFilter} closed and rolled to ${nextFy}`, 'success');
+      addToast(role === 'admin'
+        ? `FY ${fyFilter} closed, locked for all staff, and rolled to ${nextFy}`
+        : `FY ${fyFilter} closed and rolled to ${nextFy}. Ask the owner to lock it for other staff (Year Close tab).`, 'success');
     } catch (err) {
       console.error(err);
       addToast('FY close failed', 'error');
@@ -2783,6 +2799,27 @@ const Accounting = ({
     setIsSaving(false);
   };
 
+  // Years closed earlier (or closed by someone who may not change the lock list)
+  // are closed for finance users only. This puts them on the lock list too.
+  const closedNotLocked = closedButUnlocked(fiscalYearClosings, adminLockedFYs);
+  const lockClosedYears = async () => {
+    if (role !== 'admin') return addToast('Only the owner (Admin) can lock a year.', 'error');
+    if (closedNotLocked.length === 0) return;
+    try {
+      setIsSaving(true);
+      const orgRef = doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'organization');
+      const orgSnap = await getDoc(orgRef);
+      const lock = lockOnClose(orgSnap.exists() ? orgSnap.data() : null, closedNotLocked);
+      await setDoc(orgRef, { locked_fys: lock.locked_fys, fys_locked_by_close: lock.fys_locked_by_close }, { merge: true });
+      logAction('admin', 'update_fy_lock', 'organization', { locked_fys: lock.locked_fys }, `Locked closed FY ${lock.added.join(', ')}`);
+      addToast(`Locked for all staff: ${lock.added.join(', ') || closedNotLocked.join(', ')}`, 'success');
+    } catch (err) {
+      console.error(err);
+      addToast('Could not lock: ' + (err?.message || 'error'), 'error');
+    }
+    setIsSaving(false);
+  };
+
   const undoFinancialYearClose = async (closingRow) => {
     if (role !== 'admin') {
       return addToast('Only an Admin can undo a financial year closing. Managers cannot reverse a closed FY because it deletes journal entries, rolled-over opening balances, and the closing record.', 'error');
@@ -2799,6 +2836,7 @@ const Accounting = ({
     );
     if (!confirmed) return;
 
+    let relock = null; // set once the year's lock has been taken off for the undo
     try {
       setIsSaving(true);
 
@@ -2836,6 +2874,18 @@ const Accounting = ({
         console.warn('Could not refresh /users/{uid} admin mirror before FY undo:', mirrorErr);
       }
 
+      // The lock comes off first: a locked year refuses changes to its vouchers,
+      // so the closing voucher could not be deleted while it is on.
+      const orgRef = doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'organization');
+      const orgSnap = await getDoc(orgRef);
+      const orgBefore = orgSnap.exists() ? orgSnap.data() : {};
+      const lockPlan = lockOnUndo(orgBefore, closingRow.fy);
+      if (lockPlan.blocker) { addToast(lockPlan.blocker, 'error'); setIsSaving(false); return; }
+      if (lockPlan.unlock) {
+        await setDoc(orgRef, { locked_fys: lockPlan.locked_fys, fys_locked_by_close: lockPlan.fys_locked_by_close }, { merge: true });
+        relock = () => setDoc(orgRef, { locked_fys: orgBefore.locked_fys || [], fys_locked_by_close: orgBefore.fys_locked_by_close || [] }, { merge: true });
+      }
+
       const batch = writeBatch(db);
 
       // 1 + 2. The closing voucher, the partners' profit-share voucher (left behind
@@ -2852,10 +2902,13 @@ const Accounting = ({
       batch.delete(closeRef);
 
       await batch.commit();
+      relock = null;
       logAction('fiscal_year_closings', 'undo', closingRow.fy, { fy: closingRow.fy }, `Undid FY ${closingRow.fy} close`);
       addToast(`FY ${closingRow.fy} reopened successfully`, 'success');
     } catch (err) {
       console.error(err);
+      // The year is still closed: put its lock back.
+      if (relock) { try { await relock(); } catch (e) { console.warn('Could not re-lock the year after a failed undo', e); } }
       const code = err?.code || '';
       if (code === 'permission-denied' || /insufficient|permission/i.test(err?.message || '')) {
         addToast(
@@ -2943,9 +2996,9 @@ const Accounting = ({
           {/* Top-level numbers in plain English */}
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <div className="rounded-xl border border-green-200 bg-gradient-to-br from-green-50 to-white p-4">
-              <p className="text-xs font-semibold uppercase text-green-600">Total Income</p>
-              <p className="mt-1 text-2xl font-bold text-green-800">{formatCurrency(totals.sales + totals.nonInvoicedSales)}</p>
-              <p className="mt-1 text-xs text-green-600">{formatCurrency(totals.sales)} billed + {formatCurrency(totals.nonInvoicedSales)} unbilled</p>
+              <p className="text-xs font-semibold uppercase text-green-600">Total Income (invoices raised)</p>
+              <p className="mt-1 text-2xl font-bold text-green-800">{formatCurrency(totals.sales)}</p>
+              <p className="mt-1 text-xs text-green-600">Unbilled work {formatCurrency(totals.nonInvoicedSales)} is due from clients but is not income until it is invoiced</p>
             </div>
             <div className="rounded-xl border border-orange-200 bg-gradient-to-br from-orange-50 to-white p-4">
               <p className="text-xs font-semibold uppercase text-orange-600">Total Spending</p>
@@ -3225,8 +3278,8 @@ const Accounting = ({
         <div className="space-y-3">
           <div className="rounded-xl border border-teal-200 bg-teal-50 p-3">
             <p className="text-sm text-teal-800">
-              <strong>Non-Invoiced Sales:</strong> Completed projects pending invoice. 
-              Once invoice is raised, these entries automatically move to Invoiced Sales Book.
+              <strong>Unbilled work:</strong> completed projects with no invoice yet. The amount shows as due in the client's account and is carried forward,
+              but it is counted as income only when the invoice is raised, in the year of that invoice.
             </p>
           </div>
           <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
@@ -3934,6 +3987,28 @@ const Accounting = ({
                   </p>
                 </div>
               </div>
+              {/* A party account always shows what is billed and what is still unbilled. */}
+              {/^Party: /.test(selectedLedgerRow.account) && (() => {
+                const split = partyBalanceSplit(selectedLedgerRow, snapshot.unbilledByParty);
+                const side = (v) => (Math.abs(v) < 0.005 ? '' : v > 0 ? 'Dr' : 'Cr');
+                return (
+                  <div className="rounded-xl border border-slate-200 bg-white p-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-center">
+                        <p className="text-xs font-semibold uppercase text-slate-600">Billed (invoices raised)</p>
+                        <p className="mt-1 text-lg font-bold text-slate-800">{formatCurrency(Math.abs(split.billed))} {side(split.billed)}</p>
+                      </div>
+                      <div className="rounded-lg border border-purple-200 bg-purple-50 p-3 text-center">
+                        <p className="text-xs font-semibold uppercase text-purple-600">Unbilled (not yet invoiced)</p>
+                        <p className="mt-1 text-lg font-bold text-purple-800">{formatCurrency(Math.abs(split.unbilled))} {side(split.unbilled)}</p>
+                      </div>
+                    </div>
+                    <p className="mt-2 text-xs text-slate-500">
+                      Unbilled is work delivered to this party that is not invoiced yet, or a purchase order this party has not invoiced yet. Both amounts are part of the balance above and are carried forward to the next year. An invoice is counted in the year it is raised.
+                    </p>
+                  </div>
+                );
+              })()}
               {/* Entries table */}
               <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
                 <div className="overflow-x-auto">
@@ -3956,7 +4031,7 @@ const Accounting = ({
                           running += row.side === 'Dr' ? row.amount : -row.amount;
                           const sourceLabel = {
                             sales_invoice: 'Sale',
-                            non_invoiced_sales: 'Sale (Pending Inv)',
+                            non_invoiced_sales: 'Unbilled work',
                             purchase_invoice: 'Purchase',
                             receipt: 'Payment Recd',
                             vendor_payment: 'Payment Made',
@@ -4864,6 +4939,18 @@ const Accounting = ({
             </button>
           </div>
 
+          {closedNotLocked.length > 0 && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+              <div className="font-semibold">Closed, but not yet locked for all staff: {closedNotLocked.join(', ')}</div>
+              <p className="mt-1 text-xs">Finance users are already stopped from changing a closed year. Managers and other staff are stopped only when the year is also locked.</p>
+              {role === 'admin' ? (
+                <button disabled={isSaving} onClick={lockClosedYears} className="mt-2 rounded bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-60">Lock for all staff</button>
+              ) : (
+                <p className="mt-1 text-xs font-semibold">Ask the owner (Admin) to open this tab and lock {closedNotLocked.length === 1 ? 'it' : 'them'}.</p>
+              )}
+            </div>
+          )}
+
           <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
@@ -4988,6 +5075,7 @@ const Accounting = ({
                 ['GST Payable (gross)', bsL.gstPayableGross, true],
                 ['TDS Payable', bsL.tdsPayable],
                 ['Loans & Borrowings', bsL.loans],
+                ['Unbilled Work (not yet invoiced)', bsL.unbilledWork],
                 ['Outstanding Expenses', bsL.outstandingExpenses],
                 ['Suspense (Cr)', bsL.suspense],
                 ['Other Liabilities', bsL.otherLiabilities],

@@ -32,6 +32,8 @@ const DEFAULT_CHART_OF_ACCOUNTS = [
   { code: '3010', name: 'Opening Balance Equity', type: 'Equity', subType: 'Equity', normalSide: 'Cr', isSystem: true, isActive: true },
   { code: '4000', name: 'Sales Revenue', type: 'Income', subType: 'Operating Income', normalSide: 'Cr', isSystem: true, isActive: true },
   { code: '4010', name: 'Non-Invoiced Sales Revenue', type: 'Income', subType: 'Operating Income', normalSide: 'Cr', isSystem: true, isActive: true },
+  // Work delivered but not invoiced: due from the client, but not income until the invoice is raised.
+  { code: '2250', name: 'Unbilled Work (Not Yet Invoiced)', type: 'Liability', subType: 'Current Liability', normalSide: 'Cr', isSystem: true, isActive: true },
   { code: '5000', name: 'Purchase Expense', type: 'Expense', subType: 'Cost Of Goods Sold', normalSide: 'Dr', isSystem: true, isActive: true },
   { code: '5100', name: 'Salary Expense', type: 'Expense', subType: 'Operating Expense', normalSide: 'Dr', isSystem: true, isActive: true },
   { code: '5200', name: 'Expense:General', type: 'Expense', subType: 'Operating Expense', normalSide: 'Dr', isSystem: true, isActive: true },

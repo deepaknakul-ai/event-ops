@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useCallback } from 'react';
 import { promptDialog } from '../utils/dialog';
 import { shiftTimesError } from '../utils/shiftApproval';
+import { decideCheckout } from '../utils/checkoutRules';
 import { UserCheck, Clock, MapPin, CalendarDays, FileText, AlertTriangle, CheckCircle } from 'lucide-react';
 import { addDoc, updateDoc, doc, collection } from 'firebase/firestore';
 import { getLogHours, getDistance, calculateLeaveBalance, getHourlyRateForDate, splitLeavePaidUnpaid, dailyLeaveRate, formatCurrency } from '../utils/helpers';
@@ -161,17 +162,29 @@ const HRPortal = ({ employees = [], timeLogs = [], hrLeaves = [], shiftRequests 
         addToast('GPS unavailable — check-out recorded without location.', 'warning');
       }
       const now = new Date().toISOString();
+      // The same checkout rules as the Dashboard (utils/checkoutRules.js). This
+      // screen used to write the check-out with no checks at all, so the
+      // max-shift block and the late / night flags could be skipped from here.
+      const { action, message, flags, hours } = decideCheckout({ shift: activeShift, now, settings: hqSettings });
+      if (action === 'block') { setGpsLoading(false); return addToast(message, 'error'); }
+      const update = { checkOut: now, gpsCheckOut: gps, ...flags };
+      if (action === 'reason') {
+        const why = flags.lateCheckout ? `This shift is ${hours.toFixed(1)} hours long.` : 'This is a late-night check-out.';
+        const reason = await promptDialog(`${why} Enter the reason (it will be reviewed):`);
+        if (!reason || !reason.trim()) { setGpsLoading(false); return addToast('Check-out cancelled: a reason is required.', 'info'); }
+        update.lateCheckoutReason = reason.trim();
+      }
       const ref = doc(db, 'artifacts', appId, 'public', 'data', 'timeLogs', activeShift.id);
-      await updateDoc(ref, { checkOut: now, gpsCheckOut: gps });
-      logAction('timeLogs', 'check_out', activeShift.id, { checkOut: now, gpsCheckOut: gps }, 'Checked out');
-      addToast('Checked out successfully', 'success');
+      await updateDoc(ref, update);
+      logAction('timeLogs', 'check_out', activeShift.id, update, `Checked out (${hours.toFixed(1)}h)`);
+      addToast(action === 'reason' ? `Checked out — ${hours.toFixed(1)} hours (flagged for review)` : `Checked out — ${hours.toFixed(1)} hours`, action === 'reason' ? 'warning' : 'success');
     } catch (e) {
       console.error(e);
       setGpsError(e.message || 'GPS error');
       addToast('Failed to get GPS location.', 'error');
     }
     setGpsLoading(false);
-  }, [activeShift, db, appId, logAction, addToast]);
+  }, [activeShift, db, appId, logAction, addToast, hqSettings]);
 
   // ── LEAVE APPLICATION ─────────────────────────────────────────────────────
   const handleLeaveSubmit = async () => {

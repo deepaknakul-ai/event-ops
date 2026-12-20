@@ -74,6 +74,7 @@ export function generateBalanceSheetPdf(bs = {}, meta = {}) {
     ['GST Payable (gross)', num(l.gstPayableGross)],
     ...opt('TDS Payable', l.tdsPayable),
     ...opt('Loans & Borrowings', l.loans),
+    ...opt('Unbilled Work (not yet invoiced)', l.unbilledWork),
     ...opt('Outstanding Expenses', l.outstandingExpenses),
     ...opt('Suspense (Cr)', l.suspense),
     ...opt('Other Liabilities', l.otherLiabilities),

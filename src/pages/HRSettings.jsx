@@ -98,7 +98,7 @@ const HRSettings = ({ hqSettings, role, db, logAction, addToast }) => {
           {renderField("Max Shift Hours", "maxShiftHours", form, setForm, "number", "hours", 1)}
           {renderField("Auto-Close Hours", "autoCloseHours", form, setForm, "number", "hours", 1)}
         </div>
-        <p className="text-xs text-slate-500 mt-2">Shifts open longer than Auto-Close threshold will be automatically closed.</p>
+        <p className="text-xs text-slate-500 mt-2">Auto-Close Hours is not in use: the system does not close a shift by itself. To stop long shifts being paid, set Max Shift Hours and turn on "Block Checkout Beyond Max Hours" below; an open shift is then closed by an administrator from Attendance.</p>
       </div>
 
       {/* Shift Fraud Prevention */}

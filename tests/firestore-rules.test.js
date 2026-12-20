@@ -11,7 +11,7 @@
 import { readFileSync } from 'node:fs';
 import { beforeAll, afterAll, beforeEach, describe, test } from 'vitest';
 import { initializeTestEnvironment, assertFails, assertSucceeds } from '@firebase/rules-unit-testing';
-import { doc, getDoc, setDoc, updateDoc, deleteDoc, getDocs, query, where, collection } from 'firebase/firestore';
+import { doc, getDoc, setDoc, updateDoc, deleteDoc, getDocs, query, where, collection, writeBatch } from 'firebase/firestore';
 
 const HAS_EMULATOR = !!(globalThis.process?.env?.FIRESTORE_EMULATOR_HOST);
 const APP = 'TERMS 1.0.0';
@@ -631,6 +631,40 @@ describe.skipIf(!HAS_EMULATOR)('firestore.rules — role isolation', () => {
     });
     test('accountant CAN delete a tax invoice', async () => {
       await assertSucceeds(deleteDoc(doc(asUser('acct1'), path('tax_invoices', 'ti1'))));
+    });
+  });
+
+  describe('Year Close locks the year in the same save', () => {
+    // Closing writes the closing voucher AND puts the year on the lock list in
+    // one batch. The lock must not refuse the batch that sets it; afterwards it
+    // must refuse changes to that year's vouchers until it is taken off again.
+    const closeBatch = (db) => {
+      const b = writeBatch(db);
+      b.set(doc(db, path('settings', 'organization')), { locked_fys: ['2025-26'], fys_locked_by_close: ['2025-26'] }, { merge: true });
+      b.set(doc(db, path('journal_entries', 'jv_close')), { fy: '2025-26', date: '2026-03-31', source: 'fy_closing', status: 'posted', entries: [] });
+      b.set(doc(db, path('fiscal_year_closings', '2025-26')), { fy: '2025-26', status: 'closed' });
+      return b.commit();
+    };
+    beforeEach(async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await setDoc(doc(ctx.firestore(), path('settings', 'organization')), { name: 'TERMS', locked_fys: [] });
+      });
+    });
+    test('admin CAN close: the voucher and the lock go in together', async () => {
+      await assertSucceeds(closeBatch(asUser('admin1')));
+    });
+    test('after the close, a voucher in that year can no longer be added or deleted', async () => {
+      await closeBatch(asUser('admin1'));
+      await assertFails(setDoc(doc(asUser('admin1'), path('journal_entries', 'late')), { fy: '2025-26', date: '2026-03-20', entries: [] }));
+      await assertFails(deleteDoc(doc(asUser('admin1'), path('journal_entries', 'jv_close'))));
+    });
+    test('undo: once the lock is taken off, the closing voucher can be deleted', async () => {
+      await closeBatch(asUser('admin1'));
+      await assertSucceeds(setDoc(doc(asUser('admin1'), path('settings', 'organization')), { locked_fys: [], fys_locked_by_close: [] }, { merge: true }));
+      await assertSucceeds(deleteDoc(doc(asUser('admin1'), path('journal_entries', 'jv_close'))));
+    });
+    test('accountant CANNOT change the lock list', async () => {
+      await assertFails(setDoc(doc(asUser('acct1'), path('settings', 'organization')), { locked_fys: ['2025-26'] }, { merge: true }));
     });
   });
 
