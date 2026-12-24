@@ -1,34 +1,79 @@
 rules_version = '2';
+
+// RentalOps Storage rules.
+//
+// Security review 2026-12-24: the previous rules let ANY signed-in session read,
+// overwrite and delete EVERY file of every company (one catch-all, no company,
+// role, size or type check). Now:
+//   - nothing is allowed outside the four folders the app uploads to;
+//   - every one of those folders carries the company id, and the session must
+//     belong to that company and hold a staff role;
+//   - listing a folder is admin-only (file names are random, so a person who
+//     cannot list cannot find other people's files);
+//   - uploads are size-capped and may not be a web page or script.
+//
+// The company and role come from the sign-in token minted by the verifyLogin
+// Cloud Function ({ appId, role }); Storage rules cannot read Firestore here.
+// A person whose role changed or who was disabled has their sessions ended by
+// the onEmployeeWritten trigger, so a stale role does not live on.
+//
+// Files already shared through a download link keep working: a download link
+// carries its own token and does not pass through these rules.
 service firebase.storage {
   match /b/{bucket}/o {
 
-    // Helper: true only for users authenticated with a real credential
-    // (email/password, Google, etc.) — not anonymous Firebase sessions.
-    // The app creates an anonymous session on the login page before credentials
-    // are verified; those sessions must never reach Storage.
-
-    // Employee documents (ID proofs, address proofs, photos).
-    // The uploading user must own the folder path (uid matches their auth uid)
-    // OR be authenticated as a non-anonymous session (admin uploading for others).
-    match /employees/{uid}/{allPaths=**} {
-      allow read:  if request.auth != null
-                   && request.auth.token.firebase.sign_in_provider != 'anonymous';
-      allow write: if request.auth != null
-                   && request.auth.token.firebase.sign_in_provider != 'anonymous'
-                   && (request.auth.uid == uid
-                       || request.auth.token.firebase.sign_in_provider == 'password');
+    function staffOf(appId) {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider != 'anonymous'
+        && ('appId' in request.auth.token) && request.auth.token.appId == appId
+        && ('role' in request.auth.token)
+        && request.auth.token.role in ['admin', 'accountant', 'manager', 'tech', 'user', 'partner'];
+    }
+    function roleIn(appId, roles) {
+      return staffOf(appId) && request.auth.token.role in roles;
+    }
+    // At most 50 MB, and never something a browser would run as a page or script.
+    function okUpload() {
+      return request.resource.size <= 50 * 1024 * 1024
+        && (request.resource.contentType == null
+            || !request.resource.contentType.matches('(?i)(text/html|application/xhtml|image/svg|text/javascript|application/javascript|application/x-javascript).*'));
     }
 
-    // All other paths (org logos, project attachments, invoices, etc.).
-    // Read: any real authenticated user (not anonymous).
-    // Write: any real authenticated user (not anonymous).
-    //        Further role enforcement is handled by the Firestore rules on
-    //        the associated data records.
-    match /{allPaths=**} {
-      allow read:  if request.auth != null
-                   && request.auth.token.firebase.sign_in_provider != 'anonymous';
-      allow write: if request.auth != null
-                   && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    // Chat uploads (artifacts/{appId}/chat/...) and journal draft attachments
+    // (artifacts/{appId}/journal_drafts/...).
+    match /artifacts/{appId}/{allPaths=**} {
+      allow get: if staffOf(appId);
+      allow list: if roleIn(appId, ['admin']);
+      allow create, update: if staffOf(appId) && okUpload();
+      allow delete: if roleIn(appId, ['admin', 'accountant', 'manager']);
     }
+
+    // Expense proofs: any staff member attaches a proof to their own claim, and
+    // removes it when they replace it.
+    match /expense-proofs/{appId}/{allPaths=**} {
+      allow get: if staffOf(appId);
+      allow list: if roleIn(appId, ['admin']);
+      allow create, update: if staffOf(appId) && okUpload();
+      allow delete: if staffOf(appId);
+    }
+
+    // Proofs of client reimbursables, attached on the project.
+    match /reimbursable-proofs/{appId}/{allPaths=**} {
+      allow get: if staffOf(appId);
+      allow list: if roleIn(appId, ['admin']);
+      allow create, update: if staffOf(appId) && okUpload();
+      allow delete: if staffOf(appId);
+    }
+
+    // Vendor invoice scans: finance only (same roles as the Purchase Invoices page).
+    match /purchase-invoices/{appId}/{allPaths=**} {
+      allow get: if roleIn(appId, ['admin', 'accountant', 'partner']);
+      allow list: if roleIn(appId, ['admin']);
+      allow create, update: if roleIn(appId, ['admin', 'accountant']) && okUpload();
+      allow delete: if roleIn(appId, ['admin', 'accountant']);
+    }
+
+    // Everything else, including the old employees/{uid}/ folder the app no
+    // longer uploads to, is closed: no rule above matches, so access is denied.
   }
 }

@@ -9,11 +9,11 @@
  * Pipeline (in order):
  *   1. npm test                                            (unless --skip-tests)
  *   2. npm run build            -> node scripts/check-private-bundle.cjs
- *      -> firebase deploy --project default --only hosting,functions,firestore:rules
+ *      -> firebase deploy --project default --only hosting,functions,firestore:rules,storage
  *   3. npm run build:backup
- *      -> firebase deploy --project backup  --only hosting,functions,firestore:rules
+ *      -> firebase deploy --project backup  --only hosting,functions,firestore:rules,storage
  *   4. npm run build:saas
- *      -> firebase deploy --project saas    --only hosting,functions,firestore:rules
+ *      -> firebase deploy --project saas    --only hosting,functions,firestore:rules,storage
  *
  * The private build is verified by check-private-bundle.cjs BEFORE the backup
  * build overwrites dist/, so the guardrail always inspects private output.
@@ -38,7 +38,9 @@ const { execSync } = require('child_process');
 
 const ROOT = path.join(__dirname, '..');
 const SAAS_PLACEHOLDER = 'REPLACE_WITH_SAAS_PROJECT_ID';
-const DEPLOY_TARGETS = 'hosting,functions,firestore:rules';
+// storage: the Storage rules (storage.rules) were never deployed by this script,
+// so the live file rules could drift from the repo. They now go out with every deploy.
+const DEPLOY_TARGETS = 'hosting,functions,firestore:rules,storage';
 
 // Ordered edition definitions. `check` runs only for private (its bundle is the
 // one that must stay free of platform code).

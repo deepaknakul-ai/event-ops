@@ -19,16 +19,14 @@ Passwords are hashed with **PBKDF2-SHA-256** (200,000 iterations, 16-byte random
 
 ## 1. First-Time Setup (fresh installation)
 
-1. Open the app in a browser and go to the login screen.
-2. Click **Admin Recovery** (bottom-right of the login form).
-3. The app checks Firestore. Because no security document exists yet, the modal opens in **bootstrap mode** (amber banner: *"No admin account found"*).
-4. Enter:
-   - **New Admin Password** — choose a strong password.
-   - **Recovery Key** — a separate secret phrase used only to reset the password. **Store this somewhere safe** (password manager, printed note in a secure location). It cannot be recovered if lost.
-5. Click **Initialise Admin Account**.
-6. Log in with username `admin` and the password you just set.
+The sign-in page can no longer create the first admin account. Until 24 December 2026 "Admin Recovery" did this whenever a company had no security record, but that function is public, so anyone on the internet could make themselves admin of a made-up company code (security review, finding 3).
 
-> If the Firestore check fails (network error), bootstrap mode will not trigger. Follow [Section 4 — Emergency Access](#4-emergency-access-firebase-console) instead.
+A new installation is now set up in one of two ways:
+
+- **SaaS edition:** the platform console creates the company and its admin.
+- **Private edition:** create the security record in the Firebase console as described in [Section 4 — Emergency Access](#4-emergency-access-firebase-console), sign in as `admin`, then set the password and recovery key in Admin Tools > Admin Security.
+
+"Admin Recovery" still resets the admin password of an existing company with the recovery key.
 
 ---
 

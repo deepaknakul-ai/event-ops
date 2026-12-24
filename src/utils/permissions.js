@@ -385,6 +385,15 @@ const isLockedPermission = (resource, action) => {
  * @param {string} action - The action (e.g. 'create', 'delete', 'view_rates')
  * @returns {boolean}
  */
+/**
+ * Whose staff record a role may change. This mirrors the employees rule in
+ * firestore.rules, which is what actually enforces it: an admin may change any
+ * record; a manager only a Field Tech's or a Coordinator's (and never the role).
+ * Unlike `can`, this cannot be widened from the RBAC screen.
+ */
+export const canEditStaffRecord = (role, targetRole) =>
+  role === 'admin' || (role === 'manager' && (targetRole === 'tech' || targetRole === 'user'));
+
 export const can = (role, resource, action) => {
   if (!role || !resource || !action) return false;
   // Non-locked resources: honour the live config if it has an explicit entry.

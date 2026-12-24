@@ -5,9 +5,10 @@ rules_version = '2';
 //
 // Security model:
 //   - All app data lives under /artifacts/{appId}/public/data/{collection}/{doc}
-//   - Reads are open to any authenticated session (anonymous sessions are used
-//     by the login page to read employees/settings before credentials are
-//     verified — a known design constraint).
+//   - Reads require a recognised role IN THAT COMPANY (isRoleUser): a session of
+//     another company, an account with no staff record, an anonymous session or
+//     a disabled employee reads nothing. (Security review 2026-12-24: reads used
+//     to check only "signed in", so any session could read any company.)
 //   - Writes ALWAYS require a recognised role (admin/accountant/manager/tech/user).
 //     Anonymous sessions cannot write anything.
 //   - Finance-sensitive collections additionally require admin or manager.
@@ -233,13 +234,14 @@ service cloud.firestore {
     // guards below would otherwise be bypassed by this wildcard's update path.
     match /artifacts/{appId}/public/data/{collection}/{docId} {
 
-      // Reads: real (non-anonymous) authenticated sessions only.
+      // Reads: a recognised role in THIS company (isRoleUser binds the token to
+      // the appId and looks the role up here), never an anonymous session.
       // audit_logs is explicitly excluded: its specific rule below restricts
       // reads to admin/accountant only (Firestore OR semantics would let
       // this wildcard override that restriction without the exclusion).
       // employees and settings are also excluded — their specific rules below
       // apply stricter checks (employees: non-anonymous; settings/security: admin).
-      allow read: if isAuthed()
+      allow read: if isRoleUser(appId)
                   && request.auth.token.firebase.sign_in_provider != 'anonymous'
                   && collection != 'audit_logs'
                   && collection != 'employees'
@@ -259,7 +261,12 @@ service cloud.firestore {
                   && !(collection in ['chat_channels', 'chat_reads', 'chat_presence', 'chat_push_tokens',
                                       'employee_locations', 'location_history',
                                       'clients', 'users', 'expenses', 'project_financials', 'ai_usage',
-                                      'wa_conversations'])
+                                      'wa_conversations',
+                                      // append-only trail with its own stanza below
+                                      'inventory_movements',
+                                      // userRoles: not used by the app; closed to every
+                                      // client (the server's admin check once read it)
+                                      'userRoles'])
                   // Company-wide accounting ledgers + payroll: Owner + Accountant only.
                   // They carry no per-project owner and no operational role needs them,
                   // so they must never be SDK-readable by manager / tech / user.
@@ -330,7 +337,13 @@ service cloud.firestore {
         // dedicated admin-only settings stanza. Every settings writer in the app
         // expects admin-only enforcement (Chat.jsx catch: "Only an admin can
         // change this."). Excluded here so the settings stanza is authoritative.
-        collection in ['audit_logs', 'inventory_movements', 'chat_channels', 'chat_reads', 'chat_presence', 'chat_push_tokens', 'employee_locations', 'location_history', 'clients', 'users', 'expenses', 'project_financials', 'ai_usage', 'settings', 'wa_conversations', 'pending_actions', 'partner_consents']
+        collection in ['audit_logs', 'inventory_movements', 'chat_channels', 'chat_reads', 'chat_presence', 'chat_push_tokens', 'employee_locations', 'location_history', 'clients', 'users', 'expenses', 'project_financials', 'ai_usage', 'settings', 'wa_conversations', 'pending_actions', 'partner_consents',
+                       // employees: excluded so the employees stanza below is authoritative.
+                       // It was missing here, which let ANY role rewrite any staff record
+                       // (own role -> admin) through this wildcard's default.
+                       'employees',
+                       // userRoles: closed to every client.
+                       'userRoles']
       ) ? false
         // Inventory carries rate_per_day / purchase_cost, and penalties are salary
         // deductions — only admin/manager may create/edit them (tech/user must not
@@ -552,7 +565,13 @@ service cloud.firestore {
         // ai_usage: deletes would reset the AI budget meter — Cloud Function only.
         // settings: same wildcard-vs-stanza fix as create/update above — deletes
         // of settings docs must go through the admin-only settings stanza.
-        collection in ['audit_logs', 'inventory_movements', 'chat_channels', 'chat_reads', 'chat_presence', 'chat_push_tokens', 'employee_locations', 'location_history', 'clients', 'users', 'expenses', 'project_financials', 'ai_usage', 'settings', 'wa_conversations', 'pending_actions', 'partner_consents']
+        collection in ['audit_logs', 'inventory_movements', 'chat_channels', 'chat_reads', 'chat_presence', 'chat_push_tokens', 'employee_locations', 'location_history', 'clients', 'users', 'expenses', 'project_financials', 'ai_usage', 'settings', 'wa_conversations', 'pending_actions', 'partner_consents',
+                       // employees: excluded so the employees stanza below is authoritative.
+                       // It was missing here, which let ANY role rewrite any staff record
+                       // (own role -> admin) through this wildcard's default.
+                       'employees',
+                       // userRoles: closed to every client.
+                       'userRoles']
       ) ? false
         // journal_entries: admin-only AND never inside a locked FY (B7) — a
         // hard delete in a locked year would silently rewrite closed books.
@@ -603,7 +622,7 @@ service cloud.firestore {
     // Append-only mirror of challan saves.  Any role-bearing user may append;
     // nobody may edit or delete to preserve the truthful trail.
     match /artifacts/{appId}/public/data/inventory_movements/{docId} {
-      allow read: if isAuthed();
+      allow read: if isRoleUser(appId);
       allow create: if isRoleUser(appId);
       allow update, delete: if false;
     }
@@ -620,7 +639,7 @@ service cloud.firestore {
     // needs. A non-owner (incl. tech, and other managers) never reads it. Client
     // writes/deletes denied — the trigger (Admin SDK) is the sole writer.
     match /artifacts/{appId}/public/data/project_financials/{pid} {
-      allow read: if isAuthed()
+      allow read: if isRoleUser(appId)
                   && request.auth.token.firebase.sign_in_provider != 'anonymous'
                   // canViewBooks: partners see all project money (s.12(d)).
                   && (canViewBooks(appId)
@@ -637,7 +656,7 @@ service cloud.firestore {
     match /artifacts/{appId}/public/data/expenses/{docId} {
       // Read: admin/accountant/manager/partner see all; everyone else (tech/user)
       // reads ONLY their own expenses (amounts are financial — no company-wide read).
-      allow read: if isAuthed()
+      allow read: if isRoleUser(appId)
                   && request.auth.token.firebase.sign_in_provider != 'anonymous'
                   && (hasAnyRole(appId, ['admin', 'accountant', 'manager', 'partner'])
                       || resource.data.get('employee_id', '') == userEmpId());
@@ -693,7 +712,7 @@ service cloud.firestore {
     // ── Settings ──────────────────────────────────────────────────────────────
     // Secret-bearing settings docs (security, communication, payments, einvoice):
     //   admin-read only. Cloud Functions access them via Admin SDK (bypasses
-    //   rules). All other settings docs: any real (non-anonymous) session.
+    //   rules). All other settings docs: any role of THIS company.
     // Write: admin only.
     match /artifacts/{appId}/public/data/settings/{docId} {
       // settings/ai holds the LLM API key — NEVER client-readable, not even by
@@ -704,7 +723,7 @@ service cloud.firestore {
                     ? false
                     : (docId in ['security', 'communication', 'payments', 'einvoice', 'whatsapp'])
                       ? isAdmin(appId)
-                      : (isAuthed() && request.auth.token.firebase.sign_in_provider != 'anonymous');
+                      : (isRoleUser(appId) && request.auth.token.firebase.sign_in_provider != 'anonymous');
       // settings/entitlements is the tenant's plan-resolved features/limits and
       // settings/credit_labels is the credit-worthiness colour projection: the
       // tenant may READ both (to gate its UI / show party colours) but only the
@@ -803,18 +822,30 @@ service cloud.firestore {
     }
 
     // ── Employees ─────────────────────────────────────────────────────────────
-    // Read: real (non-anonymous) authenticated sessions only.
-    //   The verifyLogin Cloud Function handles all login-time credential lookups
-    //   server-side, so the login page no longer needs anonymous reads here.
-    // Create/delete: admin only.
-    // Update: admin full access; any role-bearing user may update their own
-    //         non-role fields (profile photo, contact details, etc.).
+    // Read: any role of THIS company (the verifyLogin Cloud Function does every
+    //   login-time credential lookup server-side, so no pre-login read is needed).
+    // Create: admin; a manager may add a Field Tech or Coordinator only.
+    // Delete: admin only.
+    // Update: admin full access. A manager may edit a Field Tech's or
+    //   Coordinator's record but never its role, and never the record of an
+    //   admin, accountant, partner or another manager. Anyone may update the
+    //   listed profile and password fields of their OWN record, and nothing
+    //   else (not role, status, lock flags, username/email or link tokens).
+    // The wildcard above EXCLUDES employees so this stanza is authoritative.
     match /artifacts/{appId}/public/data/employees/{empId} {
-      allow read: if isAuthed() && request.auth.token.firebase.sign_in_provider != 'anonymous';
-      allow create, delete: if isAdmin(appId);
-      allow update: if isAdmin(appId) ||
-                    (isRoleUser(appId) && empId == userEmpId() &&
-                     !('role' in request.resource.data.diff(resource.data).affectedKeys()));
+      allow read: if isRoleUser(appId);
+      allow create: if isAdmin(appId)
+                    || (hasRole(appId, 'manager')
+                        && request.resource.data.get('role', '') in ['tech', 'user']);
+      allow delete: if isAdmin(appId);
+      allow update: if isAdmin(appId)
+                    || (hasRole(appId, 'manager')
+                        && resource.data.get('role', '') in ['tech', 'user']
+                        && request.resource.data.get('role', '') == resource.data.get('role', ''))
+                    || (isRoleUser(appId) && empId == userEmpId()
+                        && request.resource.data.diff(resource.data).affectedKeys()
+                             .hasOnly(['name', 'mobile1', 'mobile2', 'address', 'updated_at',
+                                       'password', 'password_hashed', 'password_updated_at']));
     }
 
     // ── Users auth mirror ─────────────────────────────────────────────────────
@@ -837,10 +868,15 @@ service cloud.firestore {
       // NOTE: a previous variant also accepted a client-supplied employee_id and
       // matched the role against THAT employee — which let any authenticated
       // employee self-promote to admin by supplying an admin's id. Removed.
+      // A disabled employee's mirror is set to role 'disabled' by the server
+      // (onEmployeeWritten), which shuts every role check. They must not be able
+      // to write their real role back, so the employee must also be in service.
       function empRoleMatches(empId) {
         return exists(/databases/$(database)/documents/artifacts/$(appId)/public/data/employees/$(empId)) &&
                request.resource.data.role ==
-                 get(/databases/$(database)/documents/artifacts/$(appId)/public/data/employees/$(empId)).data.role;
+                 get(/databases/$(database)/documents/artifacts/$(appId)/public/data/employees/$(empId)).data.role &&
+               !(get(/databases/$(database)/documents/artifacts/$(appId)/public/data/employees/$(empId)).data.get('status', 'Active')
+                   in ['Disabled', 'Deactivated']);
       }
       allow create: if isAuthed() && uid == userEmpId() && (
         !('role' in request.resource.data) ||
@@ -864,12 +900,12 @@ service cloud.firestore {
     // chat_presence and chat_push_tokens. These collections are EXCLUDED from the
     // broad wildcard above so the rules here are authoritative (Firestore
     // OR-semantics would otherwise let the wildcard's open read override DM
-    // privacy). Open channels (team/announcement) are readable by any real user;
+    // privacy). Open channels (team/announcement) are readable by any role of this company;
     // private channels (dm/project) only by a listed member or management.
     // Each message carries a denormalised channel_type + members so reads
     // authorise without a cross-document lookup.
     function chatCanRead(appId, ctype, members) {
-      return isAuthed()
+      return isRoleUser(appId)
         && request.auth.token.firebase.sign_in_provider != 'anonymous'
         && (ctype == 'team' || ctype == 'announcement'
             || (members is list && userEmpId() in members)
@@ -931,7 +967,7 @@ service cloud.firestore {
     // is management-read only and append-only (pruned by a scheduled function via
     // the Admin SDK).
     match /artifacts/{appId}/public/data/employee_locations/{empId} {
-      allow read: if isAuthed()
+      allow read: if isRoleUser(appId)
                   && request.auth.token.firebase.sign_in_provider != 'anonymous'
                   && (empId == userEmpId() || hasAnyRole(appId, ['admin', 'manager']));
       allow create, update: if isRoleUser(appId) && empId == userEmpId();
@@ -957,7 +993,7 @@ service cloud.firestore {
       // clients they OWN. Tech/Coordinator own none, so they cannot SDK-read raw
       // client docs (which carry opening_balance / referral_rate) — they use the
       // stripped getContacts function instead.
-      allow read: if isAuthed()
+      allow read: if isRoleUser(appId)
                   && request.auth.token.firebase.sign_in_provider != 'anonymous'
                   // canViewBooks: a partner reads the full client book (s.12(d));
                   // writes below stay admin/manager as before.

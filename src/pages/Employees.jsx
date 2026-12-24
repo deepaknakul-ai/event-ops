@@ -11,7 +11,7 @@ import { useEmployeeLocations, isLocationLive, locationAge } from '../utils/useE
 import jsPDF from 'jspdf';
 import { Modal, ConfirmDeleteModal } from '../components/Shared';
 import { formatCurrency, hashPassword, normalizeHourlyRateHistory, getHourlyRateForDate, generateSecureToken, publicLink } from '../utils/helpers';
-import { ROLE_LABELS, ROLE_COLOR, can } from '../utils/permissions';
+import { ROLE_LABELS, ROLE_COLOR, can, canEditStaffRecord } from '../utils/permissions';
 import { upsertPartyAccount } from '../utils/partyAccounts';
 import { clipText } from '../utils/pdf/layout';
 
@@ -96,8 +96,17 @@ const Employees = ({ employees, role, db, appId, advances = [], logAction }) => 
     setIsModalOpen(true);
   };
 
+  // The database lets a manager change only a Field Tech's or a Coordinator's
+  // record (firestore.rules). Say so up front instead of failing without a word.
+  const staffEditBlocked = (target) => {
+    if (canEditStaffRecord(role, target?.role)) return false;
+    notify("Only the admin can change this person's record.", 'error');
+    return true;
+  };
+
   const handleSave = async () => {
     if (editingId ? !can(role, 'employees', 'edit') : !can(role, 'employees', 'create')) return notify('Access denied: insufficient permissions.', 'error');
+    if (editingId && staffEditBlocked(employees.find((e) => e.id === editingId))) return;
     // Only admin (Owner) can assign/change roles; non-admins always retain the employee's existing role
     const resolvedRole = can(role, 'employees', 'manage_roles')
       ? formData.role
@@ -161,6 +170,7 @@ const Employees = ({ employees, role, db, appId, advances = [], logAction }) => 
 
   const handlePasswordChange = async () => {
     if (!can(role, 'employees', 'edit')) return notify('Access denied: insufficient permissions.', 'error');
+    if (staffEditBlocked(selectedEmp)) return;
     if (!newPassword) return notify("Enter password", 'error');
     const hashedPw = await hashPassword(newPassword);
     await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'employees', selectedEmp.id), {
@@ -174,6 +184,7 @@ const Employees = ({ employees, role, db, appId, advances = [], logAction }) => 
 
   const handleUnlock = async (id) => {
     if (!can(role, 'employees', 'edit')) return notify('Access denied: insufficient permissions.', 'error');
+    if (staffEditBlocked(employees.find((e) => e.id === id))) return;
     if(!await confirmDialog("Unlock this account?")) return;
     await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'employees', id), {
         is_locked: false,
@@ -184,6 +195,7 @@ const Employees = ({ employees, role, db, appId, advances = [], logAction }) => 
 
   const updateStatus = async (id, status) => {
     if (!can(role, 'employees', 'edit')) return notify('Access denied: insufficient permissions.', 'error');
+    if (staffEditBlocked(employees.find((e) => e.id === id))) return;
     await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'employees', id), { status });
     logAction('employees', 'status_change', id, { status }, `Status: ${status}`);
   };
@@ -419,6 +431,7 @@ const Employees = ({ employees, role, db, appId, advances = [], logAction }) => 
     if (!can(role, 'employees', 'edit')) return notify('Access denied: insufficient permissions.', 'error');
     let token = emp.statement_link_token;
     if (!token) {
+      if (staffEditBlocked(emp)) return null;
       token = generateStatementToken();
       await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'employees', emp.id), {
         statement_link_token: token,
@@ -435,6 +448,7 @@ const Employees = ({ employees, role, db, appId, advances = [], logAction }) => 
   const ensureEmployeeLedgerToken = async (emp) => {
     let token = emp.statement_link_token;
     if (!token) {
+      if (staffEditBlocked(emp)) return null;
       token = generateStatementToken();
       await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'employees', emp.id), {
         statement_link_token: token,
@@ -452,11 +466,13 @@ const Employees = ({ employees, role, db, appId, advances = [], logAction }) => 
       return;
     }
     const token = await ensureEmployeeLedgerToken(emp);
+    if (!token) return;
     window.open(publicLink(`/employee-statement/${token}`), '_blank', 'noopener,noreferrer');
   };
 
   const toggleStatementLink = async (emp, enabled) => {
     if (!can(role, 'employees', 'edit')) return notify('Access denied: insufficient permissions.', 'error');
+    if (staffEditBlocked(emp)) return;
     await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'employees', emp.id), {
       statement_link_enabled: enabled
     });
@@ -466,6 +482,7 @@ const Employees = ({ employees, role, db, appId, advances = [], logAction }) => 
 
   const setStatementExpiry = async (emp, days) => {
     if (!can(role, 'employees', 'edit')) return notify('Access denied: insufficient permissions.', 'error');
+    if (staffEditBlocked(emp)) return;
     const expiresAt = days ? new Date(Date.now() + days * 86400000).toISOString() : null;
     await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'employees', emp.id), {
       statement_link_expires_at: expiresAt

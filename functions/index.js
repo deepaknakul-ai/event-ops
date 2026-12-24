@@ -50,6 +50,7 @@ const {
 } = require('./ledger-project');
 const { resolvePaymentTarget } = require('./payment-reference.cjs');
 const { vendorProjectsFrom, buildVendorPortal } = require('./portal-vendor.cjs');
+const { makeAuthz, employeeSessionPlan, pickOwnerEmployee, makeStaffSweep } = require('./authz.cjs');
 const {
   createCodec,
   isValidCollectionName,
@@ -471,8 +472,10 @@ exports.verifyLogin = onCall(
       // Run PBKDF2 and admin employee lookup in parallel to save one Firestore RTT.
       const [valid, empSnap] = await Promise.all([
         verifyPasswordNode(password, secData.admin_password),
+        // every admin employee (a handful at most): the sign-in must act as one
+        // who is in service, not whichever comes first (see pickOwnerEmployee).
         db.collection(`artifacts/${appId}/public/data/employees`)
-          .where('role', '==', 'admin').limit(1).get(),
+          .where('role', '==', 'admin').get(),
       ]);
 
       if (!valid) {
@@ -493,7 +496,7 @@ exports.verifyLogin = onCall(
       }
       await secRef.update(resetUpdates);
 
-      const adminEmp = empSnap.empty ? null : { id: empSnap.docs[0].id, ...empSnap.docs[0].data() };
+      const adminEmp = pickOwnerEmployee(empSnap.docs);
       const uid = adminEmp?.id || `admin_${appId}`;
       const adminProfile = {
         name: adminEmp?.name || 'System Admin',
@@ -524,6 +527,9 @@ exports.verifyLogin = onCall(
 
       const customToken = await admin.auth().createCustomToken(uid, { role: 'admin', appId });
       await registerActiveApp(appId);
+      // The owner is at the door: make sure nobody they disabled is still inside.
+      try { await sweepDisabledStaff(appId); }
+      catch (err) { logger.warn(`sweepDisabledStaff failed for ${appId}`, err); }
       return {
         token: customToken,
         role: 'admin',
@@ -611,7 +617,7 @@ exports.verifyLogin = onCall(
 
 // ── resetAdminPassword callable ────────────────────────────────────────────
 // Verifies the recovery key server-side (constant-time, rate-limited) and
-// resets the admin password.  Also handles first-time bootstrap setup.
+// resets the admin password of an EXISTING workspace.
 exports.resetAdminPassword = onCall(
   { region: 'us-central1', memory: '256MiB', timeoutSeconds: 30 },
   async (req) => {
@@ -626,42 +632,14 @@ exports.resetAdminPassword = onCall(
     const secRef = db.doc(`artifacts/${appId}/public/data/settings/security`);
     const secSnap = await secRef.get();
 
-    // Bootstrap: no security doc exists yet — create it.
+    // There is NO first-time setup here any more (security review 2026-12-24).
+    // This function is public, so "create the admin when the company has no
+    // security record" let anyone on the internet make themselves admin of a
+    // made-up company code and walk away with a real signed-in session. A new
+    // company is set up by the platform (platformCreateTenant) or by the owner
+    // from Admin Tools > Admin Security while signed in.
     if (!secSnap.exists) {
-      const hashedPass = await hashPasswordNode(newPassword);
-      const hashedKey = await hashPasswordNode(recoveryKey);
-      const adminUid = `admin_${appId}`;
-      const adminProfile = {
-        name: 'System Admin',
-        email: 'admin@rentalops.com',
-        username: 'admin',
-        role: 'admin',
-        status: 'Active',
-        mobile1: '',
-        address: 'HQ',
-        photo_url: '',
-        id_proof_url: '',
-        address_proof_url: '',
-        created_at: admin.firestore.FieldValue.serverTimestamp(),
-        updated_at: admin.firestore.FieldValue.serverTimestamp(),
-      };
-      await secRef.set({
-        admin_password: hashedPass,
-        password_hashed: true,
-        recovery_key_hash: hashedKey,
-        failed_login_attempts: 0,
-      });
-      await Promise.all([
-        db.doc(`artifacts/${appId}/public/data/employees/${adminUid}`).set(adminProfile, { merge: true }),
-        db.doc(`artifacts/${appId}/public/data/users/${adminUid}`).set({
-          email: adminProfile.email,
-          employee_id: adminUid,
-          role: adminProfile.role,
-          name: adminProfile.name,
-          updated_at: admin.firestore.FieldValue.serverTimestamp(),
-        }, { merge: true }),
-      ]);
-      return { ok: true, mode: 'bootstrap' };
+      throw new HttpsError('failed-precondition', 'Admin recovery is not set up for this workspace.');
     }
 
     const secData = secSnap.data();
@@ -747,31 +725,13 @@ exports.postScheduledDrafts = onSchedule(
 );
 
 // ── Manual callables (admin-only) ──────────────────────────────────────────
-// Reject if the caller's token was minted for a different workspace than the one
-// being acted on (defense-in-depth against cross-tenant use of a role claim).
-function assertAppMatch(auth, appId) {
-  const tokenApp = auth && auth.token && auth.token.appId;
-  if (tokenApp && appId && tokenApp !== appId) {
-    throw new HttpsError('permission-denied', 'Token was issued for a different workspace.');
-  }
-}
-
-async function assertAdmin(auth, appId) {
-  if (!auth) throw new HttpsError('unauthenticated', 'Must be signed in');
-  assertAppMatch(auth, appId);
-  const claimRole = auth.token && auth.token.role;
-  if (claimRole === 'admin') return;
-  if (!appId) throw new HttpsError('invalid-argument', 'appId required');
-  const [rolesSnap, empSnap] = await Promise.all([
-    db.doc(`artifacts/${appId}/public/data/userRoles/${auth.uid}`).get().catch(() => null),
-    db.doc(`artifacts/${appId}/public/data/employees/${auth.uid}`).get().catch(() => null),
-  ]);
-  const fromRoles = rolesSnap && rolesSnap.exists && rolesSnap.data().role;
-  const fromEmp = empSnap && empSnap.exists && empSnap.data().role;
-  if (fromRoles !== 'admin' && fromEmp !== 'admin') {
-    throw new HttpsError('permission-denied', 'Admin only');
-  }
-}
+// Who may call the privileged functions: see functions/authz.cjs. Every check
+// reads the caller's CURRENT record in the company named (never the role claim
+// minted at sign-in, and never the old client-writable `userRoles` record).
+const { assertAdmin, assertAppUser, assertRole } = makeAuthz({ db, HttpsError });
+// Closes the sessions of staff who are disabled but not yet shut out. Runs for
+// every company in the nightly job below and whenever the owner signs in.
+const sweepDisabledStaff = makeStaffSweep({ db, auth: admin.auth(), logger });
 
 async function filterAdminApps(auth, appIds) {
   if (!auth) throw new HttpsError('unauthenticated', 'Must be signed in');
@@ -829,40 +789,7 @@ exports.runRecurringTemplatesNow = onCall(
 // ── Messaging: send a generated document (PDF) by email ─────────────────────
 // Provider-agnostic — SMTP (nodemailer) or transactional API (SendGrid/Resend),
 // chosen in settings/communication. Inert until the admin configures it.
-async function assertAppUser(auth, appId) {
-  if (!auth) throw new HttpsError('unauthenticated', 'Must be signed in');
-  assertAppMatch(auth, appId);
-  const prov = auth.token && auth.token.firebase && auth.token.firebase.sign_in_provider;
-  if (prov === 'anonymous') throw new HttpsError('permission-denied', 'Anonymous sessions cannot send mail');
-  if (auth.token && auth.token.role) return;
-  if (!appId) throw new HttpsError('invalid-argument', 'appId required');
-  const [rolesSnap, empSnap] = await Promise.all([
-    db.doc(`artifacts/${appId}/public/data/userRoles/${auth.uid}`).get().catch(() => null),
-    db.doc(`artifacts/${appId}/public/data/employees/${auth.uid}`).get().catch(() => null),
-  ]);
-  const ok = (rolesSnap && rolesSnap.exists && rolesSnap.data().role) || (empSnap && empSnap.exists && empSnap.data().role);
-  if (!ok) throw new HttpsError('permission-denied', 'No role in this workspace');
-}
-
-// Resolve the caller's role (custom-token claim first, then Firestore) and throw
-// unless it is in `allowed`. For action/mutation callables (payment links, IRN,
-// outbound email) that must be limited to finance/management roles — never a
-// Field Tech or Coordinator.
-async function assertRole(auth, appId, allowed) {
-  if (!auth) throw new HttpsError('unauthenticated', 'Must be signed in');
-  assertAppMatch(auth, appId);
-  let role = auth.token && auth.token.role;
-  if (!role) {
-    if (!appId) throw new HttpsError('invalid-argument', 'appId required');
-    const [rolesSnap, empSnap] = await Promise.all([
-      db.doc(`artifacts/${appId}/public/data/userRoles/${auth.uid}`).get().catch(() => null),
-      db.doc(`artifacts/${appId}/public/data/employees/${auth.uid}`).get().catch(() => null),
-    ]);
-    role = (rolesSnap && rolesSnap.exists && rolesSnap.data().role) || (empSnap && empSnap.exists && empSnap.data().role) || null;
-  }
-  if (!allowed.includes(role)) throw new HttpsError('permission-denied', 'You do not have permission for this action.');
-  return role;
-}
+// assertAppUser / assertRole: see functions/authz.cjs (defined above).
 
 async function readCommunicationConfig(appId) {
   const snap = await db.doc(`artifacts/${appId}/public/data/settings/communication`).get();
@@ -2319,6 +2246,10 @@ exports.pruneLocationHistory = onSchedule(
     const appIds = await listAppIds();
     let total = 0;
     for (const appId of appIds) {
+      // Same nightly pass: shut out staff who are disabled but still hold a live
+      // session record (see functions/authz.cjs makeStaffSweep).
+      try { await sweepDisabledStaff(appId); }
+      catch (err) { logger.warn(`sweepDisabledStaff failed for ${appId}`, err); }
       try { total += await pruneAppLocationHistory(appId); }
       catch (e) { logger.warn(`pruneLocationHistory failed for ${appId}`, e); }
     }
@@ -2399,25 +2330,38 @@ exports.onEmployeeWritten = onDocumentWritten(
     const after = event.data && event.data.after && event.data.after.exists ? event.data.after.data() : null;
     const before = event.data && event.data.before && event.data.before.exists ? event.data.before.data() : null;
     const mirrorRef = db.doc(`artifacts/${appId}/public/data/users/${eid}`);
-    if (!after) {
-      // Employee deleted — remove the mirror so a lingering session can't keep acting
-      // as the old role (userRole() would otherwise still read the stale mirror).
+    // What to do is decided in functions/authz.cjs (employeeSessionPlan):
+    //   deleted            -> remove the mirror, end the person's sessions
+    //   disabled           -> mirror role 'disabled' (no rule recognises it, so every
+    //                         read and write is refused at once), end sessions
+    //   switched back on   -> mirror gets the real role again
+    //   role changed       -> mirror follows, sessions end (sign in again)
+    const plan = employeeSessionPlan(before, after);
+    if (plan.mirror === 'delete') {
       const snap = await mirrorRef.get().catch(() => null);
       if (snap && snap.exists) {
         await mirrorRef.delete().catch(() => {});
         logger.info(`onEmployeeWritten: employee ${eid} deleted — mirror removed`);
       }
-      return;
+    } else if (plan.mirror === 'set') {
+      // Unless told otherwise, only touch a mirror that exists: a user who never
+      // logged in has none, and userRole() falls back to the employees doc.
+      const snap = await mirrorRef.get().catch(() => null);
+      const exists = !!(snap && snap.exists);
+      if ((exists || plan.evenIfMissing) && (!exists || (snap.data().role || '') !== plan.role)) {
+        await mirrorRef.set({ role: plan.role, employee_id: eid, updated_at: new Date().toISOString() }, { merge: true });
+        logger.info(`onEmployeeWritten: employee ${eid} mirror role -> '${plan.role}'`);
+      }
     }
-    const newRole = after.role || '';
-    if (before && (before.role || '') === newRole) return; // role unchanged — nothing to sync
-    // Only touch the mirror if it exists: a user who never logged in has none, and
-    // userRole() correctly falls back to the (authoritative) employees doc for them.
-    const snap = await mirrorRef.get().catch(() => null);
-    if (snap && snap.exists) {
-      if ((snap.data().role || '') === newRole) return; // already correct — idempotent
-      await mirrorRef.set({ role: newRole, updated_at: new Date().toISOString() }, { merge: true });
-      logger.info(`onEmployeeWritten: employee ${eid} role '${before ? before.role : 'none'}' -> '${newRole}' — mirror synced`);
+    if (plan.revoke) {
+      // The uid of an employee session is the employee id (verifyLogin). A person
+      // who never signed in has no Auth user: nothing to revoke.
+      try {
+        await admin.auth().revokeRefreshTokens(eid);
+        logger.info(`onEmployeeWritten: sessions of employee ${eid} ended`);
+      } catch (e) {
+        if (e && e.code !== 'auth/user-not-found') logger.warn(`onEmployeeWritten: could not end sessions of ${eid}: ${e.message}`);
+      }
     }
   },
 );
