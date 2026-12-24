@@ -239,3 +239,21 @@ describe('ledger rows for a vendor', () => {
     expect(planned.reduce((s, r) => s + r.amount, 0)).toBe(acc.planned);
   });
 });
+
+// Job profit needs every vendor's lines on a job, not one vendor's.
+describe('every vendor at once', () => {
+  it('anyVendor gives the lines of all vendors; without it a missing vendor still gives nothing', () => {
+    const projects = [job({ purchase_orders: [po(), po({ id: 'po9', po_no: 'PO-9', vendor_id: 'other', amount: 118000, subtotal: 100000, gst_amount: 18000 })], vendor_allocations: [alloc({ vendor_id: 'third' })] })];
+    const invoices = [pi({ id: 'x', pi_no: 'PI-X', vendor_id: 'fourth', amount: 10000, gst_amount: 1800, project_id: 'p1' }), pi({ id: 'n', pi_no: 'PI-N', vendor_id: '', amount: 5000, gst_amount: 900, project_id: 'p1' })];
+    const all = vendorAccount({ anyVendor: true, projects, purchaseInvoices: invoices });
+    expect(all.lines.map((l) => [l.kind, l.label, l.base])).toEqual([
+      ['invoice', 'Vendor invoice PI-X', 10000],
+      ['invoice', 'Vendor invoice PI-N', 5000],
+      ['po', 'PO PO-1 (not yet invoiced)', 300000],
+      ['po', 'PO PO-9 (not yet invoiced)', 100000],
+      ['planned', 'Lights (no purchase order yet)', 50000],
+    ]);
+    expect(vendorAccount({ projects, purchaseInvoices: invoices }).lines).toEqual([]);
+    expect(vendorAccount({ vendorId: null, projects, purchaseInvoices: invoices }).lines).toEqual([]);
+  });
+});

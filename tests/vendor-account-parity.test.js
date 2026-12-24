@@ -65,6 +65,12 @@ describe('vendor-account.cjs ↔ vendorAccount.js parity', () => {
     expect(port(args)).toEqual(orig(args));
   });
 
+  it('gives the same lines for every vendor at once', () => {
+    const args = { anyVendor: true, projects, purchaseInvoices };
+    expect(orig(args).lines.length).toBeGreaterThan(8);
+    expect(port(args)).toEqual(orig(args));
+  });
+
   it('copes with nothing, the same way', () => {
     expect(port()).toEqual(orig());
   });

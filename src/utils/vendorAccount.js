@@ -40,6 +40,7 @@ export const vendorOpening = (party) => {
 /**
  * @param {object} input
  * @param {string} input.vendorId
+ * @param {boolean} [input.anyVendor]  count every vendor, not one (vendorId is then ignored)
  * @param {object[]} input.projects
  * @param {object[]|null} input.purchaseInvoices  the vendor invoices this role can
  *        read. For an order whose invoice is not in the list (a manager does not
@@ -48,7 +49,11 @@ export const vendorOpening = (party) => {
  * @param {number} [input.opening]   signed opening balance (see vendorOpening)
  * @param {(row:object, project:object)=>boolean} [input.matches]  extra filter, e.g. one branch
  */
-export const vendorAccount = ({ vendorId, projects = [], purchaseInvoices = null, paid = 0, opening = 0, matches = null } = {}) => {
+export const vendorAccount = ({ vendorId, anyVendor = false, projects = [], purchaseInvoices = null, paid = 0, opening = 0, matches = null } = {}) => {
+  // anyVendor: every vendor's lines at once (job profit needs a job's whole vendor cost).
+  // With no vendor named nothing matches: an invoice that names no vendor must not
+  // be handed to a caller that named none either.
+  const isVendor = (id) => anyVendor || (vendorId != null && vendorId !== '' && id === vendorId);
   const allInvoices = Array.isArray(purchaseInvoices) ? purchaseInvoices.filter(Boolean) : [];
   const activeInvoices = allInvoices.filter((x) => isActivePurchaseInvoice(x.status));
   // Invoices we can actually see, in force or not: a seen invoice is the last word
@@ -91,7 +96,7 @@ export const vendorAccount = ({ vendorId, projects = [], purchaseInvoices = null
   activeInvoices.forEach((inv) => {
     const link = (inv.linked_po_id && byLinkKey[inv.linked_po_id]) || null;
     const invVendor = inv.vendor_id || (link ? link.po.vendor_id : undefined);
-    if (invVendor !== vendorId) return;
+    if (!isVendor(invVendor)) return;
     const project = link ? link.project : (projectById[inv.project_id] || null);
     if (matches && !matches(inv, project || {})) return;
     const base = round2(num(inv.amount));
@@ -107,7 +112,7 @@ export const vendorAccount = ({ vendorId, projects = [], purchaseInvoices = null
     if (!p) return;
     const running = JOB_RUNNING.has(p.status);
     (p.purchase_orders || []).forEach((po) => {
-      if (!po || po.vendor_id !== vendorId || po.status === 'Cancelled') return;
+      if (!po || !isVendor(po.vendor_id) || po.status === 'Cancelled') return;
       if (matches && !matches(po, p)) return;
       const name = po.po_no ? `PO ${po.po_no}` : 'Purchase order';
       const ref = { poNo: po.po_no, companyId: po.party_company_id || p.party_company_id };
@@ -134,7 +139,7 @@ export const vendorAccount = ({ vendorId, projects = [], purchaseInvoices = null
       return add('po', p, `${name} (not yet invoiced)`, cost.total, cost.taxable, po, po.date, { ...ref, origin: 'po' });
     });
     (p.vendor_allocations || []).forEach((a) => {
-      if (!a || a.vendor_id !== vendorId || a.po_id) return; // covered by its purchase order
+      if (!a || !isVendor(a.vendor_id) || a.po_id) return; // covered by its purchase order
       if (matches && !matches(a, p)) return;
       const base = num(a.amount);
       const total = a.tax_amount != null ? num(a.tax_amount) : base;

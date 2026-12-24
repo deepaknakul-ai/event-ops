@@ -6,9 +6,8 @@ import {
   FileText, Download, Calendar, TrendingUp, Package,
   Users, Receipt, BarChart3, Building2
 } from 'lucide-react';
-import {
-  formatCurrency, formatCurrencyPDF, getProjectGrandTotal, getEffectivePOCost, fmtDate, sumLogisticsRecord
-} from '../utils/helpers';
+import { formatCurrency, formatCurrencyPDF, fmtDate, toNum } from '../utils/helpers';
+import { buildJobProfits, businessReportJobs, businessReportExpenses } from '../utils/jobProfit';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -103,6 +102,8 @@ const BusinessReport = ({
   payments = [],
   payouts = [],
   vendorPayments = [],
+  purchaseInvoices = [],
+  taxInvoices = [],
   role,
 }) => {
   const [preset, setPreset]         = useState('this_month');
@@ -128,59 +129,19 @@ const BusinessReport = ({
   }, [startDate, endDate]);
 
   // ── SECTION 1: Project Financial Summary ──────────────────────────────────
-  const projectSummary = useMemo(() => {
-    if (!startDate) return [];
-    return projects
-      .filter(p => p.status !== 'Cancelled')
-      .filter(p => {
-        // Include project if its event window overlaps the selected period
-        const pStart = new Date(p.start_date);
-        const pEnd   = new Date(p.end_date);
-        return pEnd >= startDate && pStart <= endDate;
-      })
-      .map(p => {
-        const revenue = getProjectGrandTotal(p);
-
-        // Direct Costs = logistics charges (billed to client) + approved employee expenses
-        let logisticsCosts = 0;
-        if (p.logistics_costs) {
-          Object.values(p.logistics_costs).forEach(c => {
-            logisticsCosts += sumLogisticsRecord(c).total;
-          });
-        }
-        const reimbursable   = (p.reimbursable_expenses || []).reduce((s, e) => s + (e.amount || 0), 0);
-        const projectExpenses = expenses
-          .filter(e => e.project_id === p.id && !isExcluded(e.status))
-          .reduce((s, e) => s + parseFloat(e.amount || 0), 0);
-        const directCosts = logisticsCosts + projectExpenses + reimbursable;
-
-        // Outsourcing Costs = active Purchase Orders + unlinked vendor allocations
-        const activePOs = (p.purchase_orders   || []).filter(po => po.status !== 'Cancelled');
-        const outsourcingFromPOs    = activePOs.reduce((acc, po) => acc + getEffectivePOCost(po).total, 0);
-        const unlinkedAllocs        = (p.vendor_allocations || []).filter(a => !a.po_id);
-        const outsourcingFromAllocs = unlinkedAllocs.reduce((acc, v) => acc + (v.tax_amount || 0), 0);
-        const outsourcingCosts      = outsourcingFromPOs + outsourcingFromAllocs;
-
-        const netProfit = revenue - directCosts - outsourcingCosts;
-        const client    = clients.find(c => c.id === p.client_id);
-
-        return {
-          id:               p.id,
-          name:             p.project_name,
-          client:           client?.name || '—',
-          status:           p.status,
-          startDate:        p.start_date,
-          endDate:          p.end_date,
-          venue:            p.venue || '—',
-          revenue,
-          directCosts,
-          outsourcingCosts,
-          netProfit,
-          margin:           revenue > 0 ? ((netProfit / revenue) * 100).toFixed(1) : '0.0',
-        };
-      })
-      .sort((a, b) => new Date(a.startDate) - new Date(b.startDate));
-  }, [projects, clients, expenses, startDate, endDate]);
+  // One rule for a job's profit (../utils/jobProfit), shared with Reports > Project
+  // Profit & Loss: the whole job without GST, income and vendor cost split into
+  // invoiced / not yet invoiced, transport charged to the client as income, and
+  // only approved expense claims as a cost. Every job that touches the period is
+  // listed, but its money is counted once: for a job that has started, in the
+  // period it ends in (row.counted).
+  const jobProfits = useMemo(
+    () => buildJobProfits({ projects, expenses, purchaseInvoices, taxInvoices }),
+    [projects, expenses, purchaseInvoices, taxInvoices]);
+  const jobList = useMemo(
+    () => businessReportJobs({ projects, clients, profits: jobProfits, start: startDate, end: endDate }),
+    [projects, clients, jobProfits, startDate, endDate]);
+  const projectSummary = jobList.rows;
 
   // ── SECTION 2: Inventory & Equipment Utilization ─────────────────────────
   const inventoryUtilization = useMemo(() => {
@@ -202,7 +163,8 @@ const BusinessReport = ({
         }
         itemMap[key].projects.add(proj.id);
         itemMap[key].totalDays    += (item.qty || 0) * (item.days || 0);
-        itemMap[key].totalRevenue += (item.total || 0);
+        // Without GST, like the rest of the report (older lines may hold only a total).
+        itemMap[key].totalRevenue += toNum(item.amount != null ? item.amount : item.total);
       });
     });
     return Object.values(itemMap)
@@ -265,57 +227,21 @@ const BusinessReport = ({
   }, [expenses, employees, projects, startDate, endDate]);
 
   // ── SECTION 5: Consolidated Expense Report ────────────────────────────────
-  const consolidatedExpenses = useMemo(() => {
-    if (!startDate) return [];
-    const catMap = {};
-
-    // Employee expense claims
-    expenses.forEach(exp => {
-      if (isExcluded(exp.status)) return;
-      if (!inRange(exp.date || exp.created_at)) return;
-      const cat = exp.category || 'Misc';
-      catMap[cat] = (catMap[cat] || 0) + parseFloat(exp.amount || 0);
-    });
-
-    // Logistics charges on projects in-period
-    const logisticsLabels = {
-      travel:        'Travel',
-      accommodation: 'Accommodation',
-      food:          'Food & Beverage',
-      labour:        'Labour',
-      transport:     'Transport',
-    };
-    projectSummary.forEach(proj => {
-      const full = projects.find(p => p.id === proj.id);
-      if (!full?.logistics_costs) return;
-      Object.entries(full.logistics_costs).forEach(([type, c]) => {
-        if (!c.amount) return;
-        const cat   = logisticsLabels[type] || type;
-        const total = sumLogisticsRecord(c).total;
-        catMap[cat] = (catMap[cat] || 0) + total;
-      });
-    });
-
-    // Outsourcing / sub-contractors
-    const outsourcingTotal = projectSummary.reduce((s, p) => s + p.outsourcingCosts, 0);
-    if (outsourcingTotal > 0) {
-      const key = 'Outsourcing / Sub-contractors';
-      catMap[key] = (catMap[key] || 0) + outsourcingTotal;
-    }
-
-    return Object.entries(catMap)
-      .map(([category, total]) => ({ category, total }))
-      .sort((a, b) => b.total - a.total);
-  }, [expenses, projectSummary, projects, startDate, endDate]);
+  // Approved claims dated in the period, plus the vendor cost of the jobs counted
+  // in it. Transport and the like charged to a client are income, not spending.
+  const spending = useMemo(
+    () => businessReportExpenses({ expenses, outsourcing: jobList.totals.outsourcingCosts, start: startDate, end: endDate }),
+    [expenses, jobList, startDate, endDate]);
+  const consolidatedExpenses = spending.rows;
 
   // ── Period totals ─────────────────────────────────────────────────────────
-  const totals = useMemo(() => ({
-    revenue:          projectSummary.reduce((s, p) => s + p.revenue, 0),
-    directCosts:      projectSummary.reduce((s, p) => s + p.directCosts, 0),
-    outsourcingCosts: projectSummary.reduce((s, p) => s + p.outsourcingCosts, 0),
-    netProfit:        projectSummary.reduce((s, p) => s + p.netProfit, 0),
-    totalExpenses:    consolidatedExpenses.reduce((s, c) => s + c.total, 0),
-  }), [projectSummary, consolidatedExpenses]);
+  const totals = useMemo(() => ({ ...jobList.totals, totalExpenses: spending.total }), [jobList, spending]);
+  const listedNote = projectSummary.length === totals.jobs
+    ? `${totals.jobs} job(s) counted`
+    : `${totals.jobs} job(s) counted of ${projectSummary.length} listed`;
+  // Words for the screen and the PDF, so both say the same thing.
+  const basisNote = 'All figures are without GST. A job is counted once, in the period it ends in, and only after it has started. '
+    + 'Transport charged to the client is income. Only approved expense claims are a cost.';
 
   // ── PDF Export ────────────────────────────────────────────────────────────
   const exportPDF = () => {
@@ -361,8 +287,8 @@ const BusinessReport = ({
 
     // KPI boxes
     const kpis = [
-      ['Total Revenue',  formatCurrencyPDF(totals.revenue)],
-      ['Direct Costs',   formatCurrencyPDF(totals.directCosts)],
+      ['Job Income (without GST)', formatCurrencyPDF(totals.revenue)],
+      ['Expense Claims (approved)', formatCurrencyPDF(totals.directCosts)],
       ['Outsourcing',    formatCurrencyPDF(totals.outsourcingCosts)],
       ['Net Profit',     formatCurrencyPDF(totals.netProfit)],
     ];
@@ -389,23 +315,38 @@ const BusinessReport = ({
     autoTable(doc, {
       ...tblOpts,
       startY: y,
-      head: [['Project / Event', 'Client', 'Status', 'Start', 'End', 'Venue', 'Revenue', 'Direct Costs', 'Outsourcing', 'Net Profit', 'Margin']],
+      head: [['Project / Event', 'Client', 'Status', 'Start', 'End', 'Venue', 'Income', 'Invoiced', 'Expense Claims', 'Outsourcing', 'Net Profit', 'Margin']],
       body: [
         ...projectSummary.map(p => [
-          p.name, p.client, p.status, p.startDate, p.endDate, p.venue,
-          formatCurrencyPDF(p.revenue), formatCurrencyPDF(p.directCosts),
+          p.counted ? p.name : `${p.name} (${p.note})`, p.client, p.status, p.startDate, p.endDate, p.venue,
+          formatCurrencyPDF(p.revenue), formatCurrencyPDF(p.invoiced), formatCurrencyPDF(p.directCosts),
           formatCurrencyPDF(p.outsourcingCosts), formatCurrencyPDF(p.netProfit), `${p.margin}%`,
         ]),
         [
-          { content: 'TOTALS', colSpan: 6, styles: { fontStyle: 'bold', fillColor: [241, 245, 249] } },
-          formatCurrencyPDF(totals.revenue), formatCurrencyPDF(totals.directCosts),
+          { content: `TOTALS (${listedNote})`, colSpan: 6, styles: { fontStyle: 'bold', fillColor: [241, 245, 249] } },
+          formatCurrencyPDF(totals.revenue), formatCurrencyPDF(totals.invoiced), formatCurrencyPDF(totals.directCosts),
           formatCurrencyPDF(totals.outsourcingCosts), formatCurrencyPDF(totals.netProfit),
           totals.revenue > 0 ? `${((totals.netProfit / totals.revenue) * 100).toFixed(1)}%` : '—',
         ],
       ],
+      // A job listed but not counted in the totals is printed in grey.
+      didParseCell: (data) => {
+        const row = projectSummary[data.row.index];
+        if (data.section === 'body' && row && !row.counted) data.cell.styles.textColor = [148, 163, 184];
+      },
     });
 
-    y = doc.lastAutoTable.finalY + 8;
+    y = doc.lastAutoTable.finalY + 5;
+    doc.setFontSize(7);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(100, 116, 139);
+    const basisLines = doc.splitTextToSize(
+      `${basisNote} Profit already in the books (invoiced income less vendor invoices and approved claims): ${formatCurrencyPDF(totals.bookedProfit)}.`
+      + (totals.pendingClaims > 0 ? ` Expense claims awaiting approval, not counted: ${formatCurrencyPDF(totals.pendingClaims)}.` : ''),
+      pageW - 28);
+    doc.text(basisLines, 14, y);
+    doc.setTextColor(0, 0, 0);
+    y += basisLines.length * 3 + 5;
 
     // Section 2
     if (y > pageH - 60) { doc.addPage(); addHeader(); y = 26; }
@@ -513,14 +454,18 @@ const BusinessReport = ({
       [`Period: ${periodLabel}`],
       [],
       ['Project / Event', 'Client', 'Status', 'Start Date', 'End Date', 'Venue',
-        'Revenue (₹)', 'Direct Costs (₹)', 'Outsourcing (₹)', 'Net Profit (₹)', 'Margin %'],
+        'Income without GST (₹)', 'Of which invoiced (₹)', 'Expense Claims approved (₹)', 'Outsourcing (₹)', 'Net Profit (₹)', 'Margin %', 'In totals'],
       ...projectSummary.map(p => [
         p.name, p.client, p.status, p.startDate, p.endDate, p.venue,
-        p.revenue, p.directCosts, p.outsourcingCosts, p.netProfit, parseFloat(p.margin),
+        p.revenue, p.invoiced, p.directCosts, p.outsourcingCosts, p.netProfit, parseFloat(p.margin), p.counted ? 'Yes' : p.note,
       ]),
-      ['', '', '', '', '', 'TOTALS',
-        totals.revenue, totals.directCosts, totals.outsourcingCosts, totals.netProfit,
-        totals.revenue > 0 ? parseFloat(((totals.netProfit / totals.revenue) * 100).toFixed(1)) : 0],
+      ['', '', '', '', '', `TOTALS (${listedNote})`,
+        totals.revenue, totals.invoiced, totals.directCosts, totals.outsourcingCosts, totals.netProfit,
+        totals.revenue > 0 ? parseFloat(((totals.netProfit / totals.revenue) * 100).toFixed(1)) : 0, ''],
+      [],
+      [basisNote],
+      ['Profit already in the books (invoiced income less vendor invoices and approved claims)', '', '', '', '', '', totals.bookedProfit],
+      ['Expense claims awaiting approval, not counted', '', '', '', '', '', totals.pendingClaims],
     ];
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(s1), '1. Project Summary');
 
@@ -670,8 +615,8 @@ const BusinessReport = ({
           {/* ── KPI Summary ── */}
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
             {[
-              { label: 'Total Revenue',  value: totals.revenue,          colorClass: 'border-emerald-100 text-emerald-700' },
-              { label: 'Direct Costs',   value: totals.directCosts,       colorClass: 'border-orange-100 text-orange-700' },
+              { label: 'Job Income (without GST)', value: totals.revenue, colorClass: 'border-emerald-100 text-emerald-700' },
+              { label: 'Expense Claims (approved)', value: totals.directCosts, colorClass: 'border-orange-100 text-orange-700' },
               { label: 'Outsourcing',    value: totals.outsourcingCosts,  colorClass: 'border-red-100 text-red-700' },
               {
                 label: 'Net Profit',
@@ -682,9 +627,14 @@ const BusinessReport = ({
               <div key={label} className={`bg-white rounded-xl border p-4 shadow-sm ${colorClass}`}>
                 <div className="text-xs font-medium text-slate-500 mb-1">{label}</div>
                 <div className={`text-lg font-bold ${colorClass.split(' ')[1]}`}>{formatCurrency(value)}</div>
-                <div className="text-xs text-slate-400 mt-1">{projectSummary.length} project(s) in period</div>
+                <div className="text-xs text-slate-400 mt-1">{listedNote}</div>
               </div>
             ))}
+          </div>
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
+            {basisNote} Of the income, {formatCurrency(totals.invoiced)} is invoiced.
+            Profit already in the books (invoiced income less vendor invoices and approved claims): {formatCurrency(totals.bookedProfit)}.
+            {totals.pendingClaims > 0 && <> Expense claims awaiting approval, not counted: {formatCurrency(totals.pendingClaims)}.</>}
           </div>
 
           {/* ─────────────────────────────────────────────────────────────────── */}
@@ -702,8 +652,9 @@ const BusinessReport = ({
                       <th className="p-2.5 whitespace-nowrap">Client</th>
                       <th className="p-2.5 whitespace-nowrap">Status</th>
                       <th className="p-2.5 whitespace-nowrap">Dates</th>
-                      <th className="p-2.5 text-right whitespace-nowrap">Revenue</th>
-                      <th className="p-2.5 text-right whitespace-nowrap">Direct Costs</th>
+                      <th className="p-2.5 text-right whitespace-nowrap">Income</th>
+                      <th className="p-2.5 text-right whitespace-nowrap">Invoiced</th>
+                      <th className="p-2.5 text-right whitespace-nowrap">Expense Claims</th>
                       <th className="p-2.5 text-right whitespace-nowrap">Outsourcing</th>
                       <th className="p-2.5 text-right whitespace-nowrap">Net Profit</th>
                       <th className="p-2.5 text-right whitespace-nowrap">Margin</th>
@@ -711,8 +662,11 @@ const BusinessReport = ({
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {projectSummary.map(p => (
-                      <tr key={p.id} className="hover:bg-slate-50 transition-colors">
-                        <td className="p-2.5 font-medium text-slate-800">{p.name}</td>
+                      <tr key={p.id} className={`hover:bg-slate-50 transition-colors ${p.counted ? '' : 'opacity-50'}`}>
+                        <td className="p-2.5 font-medium text-slate-800">
+                          {p.name}
+                          {!p.counted && <div className="text-[10px] font-normal italic text-slate-500">{p.note}</div>}
+                        </td>
                         <td className="p-2.5 text-slate-600">{p.client}</td>
                         <td className="p-2.5">
                           <span className={`text-xs px-2 py-0.5 rounded-full border ${STATUS_PILL[p.status] || 'bg-slate-100 text-slate-600 border-slate-200'}`}>
@@ -723,6 +677,7 @@ const BusinessReport = ({
                           {p.startDate} → {p.endDate}
                         </td>
                         <td className="p-2.5 text-right font-medium text-emerald-700">{formatCurrency(p.revenue)}</td>
+                        <td className="p-2.5 text-right text-slate-600">{formatCurrency(p.invoiced)}</td>
                         <td className="p-2.5 text-right text-orange-600">{formatCurrency(p.directCosts)}</td>
                         <td className="p-2.5 text-right text-red-600">{formatCurrency(p.outsourcingCosts)}</td>
                         <td className={`p-2.5 text-right font-semibold ${p.netProfit >= 0 ? 'text-emerald-700' : 'text-red-600'}`}>
@@ -738,9 +693,10 @@ const BusinessReport = ({
                     <tr>
                       <td colSpan={4} className="p-2.5">
                         TOTALS &nbsp;
-                        <span className="font-normal text-xs text-slate-500">({projectSummary.length} projects)</span>
+                        <span className="font-normal text-xs text-slate-500">({listedNote})</span>
                       </td>
                       <td className="p-2.5 text-right text-emerald-700">{formatCurrency(totals.revenue)}</td>
+                      <td className="p-2.5 text-right text-slate-700">{formatCurrency(totals.invoiced)}</td>
                       <td className="p-2.5 text-right text-orange-600">{formatCurrency(totals.directCosts)}</td>
                       <td className="p-2.5 text-right text-red-600">{formatCurrency(totals.outsourcingCosts)}</td>
                       <td className={`p-2.5 text-right ${totals.netProfit >= 0 ? 'text-emerald-700' : 'text-red-600'}`}>
@@ -762,6 +718,7 @@ const BusinessReport = ({
           {/* SECTION 2 – Inventory & Equipment Utilization                      */}
           {/* ─────────────────────────────────────────────────────────────────── */}
           <SectionCard icon={Package} title="2. Inventory & Equipment Utilization" count={`${inventoryUtilization.length} items`}>
+            <p className="mb-3 text-xs text-slate-500">Covers every job listed in section 1, counted in the totals or not. Amounts are the item charges without GST.</p>
             {inventoryUtilization.length === 0 ? (
               <EmptyState msg="No equipment was allocated to projects in this period." />
             ) : (
@@ -904,6 +861,10 @@ const BusinessReport = ({
           {/* SECTION 5 – Consolidated Expense Report                           */}
           {/* ─────────────────────────────────────────────────────────────────── */}
           <SectionCard icon={BarChart3} title="5. Consolidated Expense Report" count={`${consolidatedExpenses.length} categories`}>
+            <p className="mb-3 text-xs text-slate-500">
+              Approved expense claims dated in this period, and the vendor cost of the jobs counted in it, without GST.
+              {spending.awaitingApproval > 0 && <> Claims awaiting approval, not counted: {formatCurrency(spending.awaitingApproval)}.</>}
+            </p>
             {consolidatedExpenses.length === 0 ? (
               <EmptyState msg="No expenses found for this period." />
             ) : (

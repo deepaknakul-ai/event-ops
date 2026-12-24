@@ -11,7 +11,7 @@ const round2 = (value) => Math.round((parseFloat(value || 0) + Number.EPSILON) *
  *   Level 1 (lowest):  Itemised cost (items + logistics)
  * Returns { taxable, gst, total, source }
  */
-const getProjectRevenue = (project, taxInvoiceForProject) => {
+export const getProjectRevenue = (project, taxInvoiceForProject) => {
   // Level 3: Tax Invoice value — most authoritative
   if (taxInvoiceForProject) {
     const taxable = round2(taxInvoiceForProject.taxable || 0);

@@ -8,7 +8,7 @@ import { FileText, Mail, MessageCircle, TrendingUp, AlertCircle } from 'lucide-r
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import * as XLSX from '@e965/xlsx';
-import { formatCurrency, getProjectGrandTotal, getProjectGST, getFinancialYear, getEffectivePOCost, getPackageGstSummary, getGSTR1Category, fmtDate, round2, isProjectInvoiced, sumLogisticsRecord, isActiveTaxInvoice } from '../utils/helpers';
+import { formatCurrency, getProjectGrandTotal, getProjectGST, getFinancialYear, getEffectivePOCost, getGSTR1Category, fmtDate, round2, isProjectInvoiced, isActiveTaxInvoice } from '../utils/helpers';
 import { GST_STATE_CODES } from '../utils/constants';
 import { can } from '../utils/permissions';
 import { drawColumn } from '../utils/pdf/layout';
@@ -16,8 +16,12 @@ import { buildMergedSnapshot, findPartyRow } from '../utils/reportSnapshot';
 import { buildGstReturnData, poInvoicesNotice } from '../utils/gstReturnData';
 import { dateRangeFilter, gstMonthlyRows, gstRatewiseRows, itcRegisterRows } from '../utils/gstReportViews';
 import { vendorAccount, vendorLedgerRows } from '../utils/vendorAccount';
+import { buildJobProfits, jobProfitRows } from '../utils/jobProfit';
 
 const GST_VIEWS = ['gst_report', 'gst_ratewise', 'itc_register'];
+// Views that show a job's profit. Both use ../utils/jobProfit, so they agree with
+// each other, with the Business Report and (for the invoiced part) with the books.
+const JOB_PROFIT_VIEWS = ['project_pnl', 'pnl_timeline'];
 // A column of counts ("Invoices Count") is a whole number, not rupees.
 const isCountColumn = (key) => /count$/i.test(String(key));
 const isExpenseExcludedStatus = (status) => status === 'Rejected' || status === 'Disapproved';
@@ -112,6 +116,11 @@ const Reports = ({
   const getPartyBalanceFromSnapshot = (entityName, entityId) => findPartyRow(accountingSnapshot, { id: entityId, name: entityName })?.balance || 0;
 
   // --- Data Preparation Logic ---
+  const isJobProfitView = JOB_PROFIT_VIEWS.includes(reportType);
+  const jobProfits = useMemo(
+    () => (isJobProfitView ? buildJobProfits({ projects, expenses, purchaseInvoices, taxInvoices }) : null),
+    [isJobProfitView, projects, expenses, purchaseInvoices, taxInvoices]);
+
   const reportData = useMemo(() => {
 
     // --- 1. Client Ledger Report ---
@@ -754,66 +763,12 @@ const Reports = ({
     }
 
     // --- 5. Project Profit & Loss (NEW) ---
+    // One rule for a job's profit (../utils/jobProfit): the whole job without GST,
+    // income and vendor cost split into invoiced / not yet invoiced, transport
+    // charged to the client as income, and only approved expense claims as a cost.
     if (reportType === 'project_pnl') {
-        if (!selectedProject) return [];
-
-        // Check if package cost is specified
-        const hasPackageCost = selectedProject.package_cost && selectedProject.package_cost > 0;
-
-        let totalRevenue = 0;
-        let revenueItems = [];
-
-        if (hasPackageCost) {
-            // Use package cost as the sole revenue
-            // Same GST as the tax invoice (rate-wise), not a flat package rate.
-            const pkg = getPackageGstSummary(selectedProject);
-            totalRevenue = pkg.total;
-            revenueItems = [
-                { Section: 'REVENUE', Item: 'Package Cost (Excl. GST)', Amount: pkg.taxable },
-                { Section: 'REVENUE', Item: pkg.label, Amount: pkg.gst }
-            ];
-        } else {
-            // Calculate from items and logistics
-            const equipmentRevenue = (selectedProject.items || []).reduce((acc, i) => acc + (i.total || 0), 0);
-            let logisticsRevenue = 0;
-            if (selectedProject.logistics_costs) {
-                Object.values(selectedProject.logistics_costs).forEach(c => {
-                   logisticsRevenue += sumLogisticsRecord(c).total; // split-line aware (amount + GST)
-                });
-            }
-            totalRevenue = equipmentRevenue + logisticsRevenue;
-            revenueItems = [
-                { Section: 'REVENUE', Item: 'Equipment Rental', Amount: equipmentRevenue },
-                { Section: 'REVENUE', Item: 'Logistics & Services', Amount: logisticsRevenue }
-            ];
-        }
-
-        // Cost Calculations (same for both scenarios)
-        // Cost waterfall: POs (invoice actuals if Accepted/Verified, else PO committed cost) + unlinked allocations
-        const posForPnl = (selectedProject.purchase_orders || []).filter(po => po.status !== 'Cancelled');
-        const outsourcingFromPOs = posForPnl.reduce((acc, po) => acc + getEffectivePOCost(po).total, 0);
-        const unlinkedAllocsForPnl = (selectedProject.vendor_allocations || []).filter(a => !a.po_id);
-        const outsourcingFromAllocs = unlinkedAllocsForPnl.reduce((acc, v) => acc + (v.tax_amount || 0), 0);
-        const outsourcingCost = outsourcingFromPOs + outsourcingFromAllocs;
-        // Label shows source of cost data for transparency
-        const hasPOInvoice = posForPnl.some(po => po.vendor_invoice?.status === 'Accepted' || po.vendor_invoice?.status === 'Verified');
-        const costLabel = hasPOInvoice ? 'Outsourcing — Invoice Actuals' : posForPnl.length > 0 ? 'Outsourcing — PO Committed' : 'Outsourcing — Allocation Estimate';
-
-        const directExpenses = expenses
-          .filter(e => e.project_id === selectedProject.id && !isExpenseExcludedStatus(e.status))
-          .reduce((acc, e) => acc + parseFloat(e.amount || 0), 0);
-
-        const totalCost = outsourcingCost + directExpenses;
-        const netProfit = totalRevenue - totalCost;
-
-        return [
-            ...revenueItems,
-            { Section: 'REVENUE', Item: 'Total Revenue', Amount: totalRevenue, _isTotal: true },
-            { Section: 'COSTS', Item: costLabel, Amount: -outsourcingCost },
-            { Section: 'COSTS', Item: 'Direct Expenses', Amount: -directExpenses },
-            { Section: 'COSTS', Item: 'Total Costs', Amount: -totalCost, _isTotal: true },
-            { Section: 'PROFIT', Item: 'Net Profit / Loss', Amount: netProfit, _isTotal: true }
-        ];
+        if (!selectedProject || !jobProfits) return [];
+        return jobProfitRows(jobProfits[selectedProject.id]);
     }
 
     // --- 12. GST Report — Monthly Output vs Input GST ---
@@ -836,28 +791,18 @@ const Reports = ({
         })
         .sort((a, b) => new Date(a.end_date) - new Date(b.end_date))
         .map(p => {
-          const revenue = getProjectGrandTotal(p);
-          // Cost waterfall: POs (invoice actuals if Accepted/Verified → PO amount) + unlinked allocations
-          const posForTimeline = (p.purchase_orders || []).filter(po => po.status !== 'Cancelled');
-          const outsourcingFromPOs = posForTimeline.reduce((acc, po) => acc + getEffectivePOCost(po).total, 0);
-          const unlinkedForTimeline = (p.vendor_allocations || []).filter(a => !a.po_id);
-          const outsourcingFromAllocs = unlinkedForTimeline.reduce((acc, v) => acc + parseFloat(v.tax_amount || 0), 0);
-          const outsourcing = outsourcingFromPOs + outsourcingFromAllocs;
-          const directExpenses = expenses
-            .filter(ex => ex.project_id === p.id && !isExpenseExcludedStatus(ex.status))
-            .reduce((acc, ex) => acc + parseFloat(ex.amount || 0), 0);
-          const totalCosts = outsourcing + directExpenses;
-          const profit = revenue - totalCosts;
-          const margin = revenue > 0 ? parseFloat(((profit / revenue) * 100).toFixed(1)) : 0;
+          // Same job profit as Project Profit & Loss above, without GST.
+          const jp = (jobProfits && jobProfits[p.id]) || null;
           const clientName = clients.find(c => c.id === p.client_id)?.name || '—';
           return {
             Project: p.project_name,
             Client: clientName,
             Date: p.end_date,
-            Revenue: revenue,
-            'Total Costs': totalCosts,
-            'Net Profit': profit,
-            'Margin %': margin,
+            Revenue: jp ? jp.income.total : 0,
+            Invoiced: jp ? jp.income.invoiced : 0,
+            'Total Costs': jp ? jp.cost : 0,
+            'Net Profit': jp ? jp.profit : 0,
+            'Margin %': jp ? jp.marginPct : 0,
           };
         });
     }
@@ -1002,7 +947,7 @@ const Reports = ({
     if (reportType === 'gst_ratewise') return gstData ? gstRatewiseRows(gstData) : [];
 
     return [];
-  }, [reportType, filterId, selectedProjId, partyInvoiceFilter, startDate, endDate, projects, clients, payments, expenses, employees, vendorPayments, purchaseInvoices, taxInvoices, accountingSnapshot, gstData]);
+  }, [reportType, filterId, selectedProjId, partyInvoiceFilter, startDate, endDate, projects, clients, payments, expenses, employees, vendorPayments, purchaseInvoices, taxInvoices, accountingSnapshot, gstData, jobProfits]);
 
   // --- Export Functions ---
   const exportPDF = () => {
@@ -1264,6 +1209,11 @@ const Reports = ({
       {isGstView && (
         <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
           These figures are the same as Accounting &gt; GST for the same dates: output GST from tax invoices raised, input GST from vendor invoices entered, less credit and debit notes. A purchase order the vendor has not invoiced, and work not yet invoiced, are not counted.
+        </div>
+      )}
+      {isJobProfitView && (
+        <div className="mb-4 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
+          Job profit is shown for the whole job, without GST. Income and vendor cost are split into what is invoiced and what is not yet invoiced: the invoiced part is what the books hold. Transport charged to the client is income. Only approved expense claims are a cost.
         </div>
       )}
       {isGstView && gstData && poInvoicesNotice(gstData.poInvoicesNotInReturn) && (
